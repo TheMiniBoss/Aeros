@@ -1,0 +1,817 @@
+// Copyright Aeros. All Rights Reserved.
+// Cloud density of the custom renderer: port of the volumetric cloud material (aeros_setup.py, CLOUD_HLSL)
+// onto the generated noises, with a continuous level of detail. Octaves goes from 4 (near) to 1 (far);
+// each detail octave blends to its mean (0.5) as Octaves drops below its index, so detail fades in and
+// out with distance instead of popping between mips.
+// Units: km, Unreal world axes (z up). PosKm is the absolute world position.
+
+#pragma once
+
+Texture2D WeatherMap;     // R cover, G base (0-5 km), B top (0-16 km), A precipitation
+Texture2D ShapeMap;       // R anvil cover, G updraft, B gust front / shelf, A convective activity
+Texture2D LayerMapA;      // R mid cover, G mid base (/10 km), B mid form (0 As .. 1 Ac), A low form (0 St .. 0.5 Sc .. 1 Cu)
+Texture2D LayerMapB;      // R high cover, G high base (/16 km), B high form (0 Cs .. 0.5 Ci .. 1 Cc), A mid top (/10 km)
+float2 HighWindDir;       // world xy, unit: cirrus streaks lie along the upper wind
+Texture3D VolumePrev;     // voxel storm anatomy (R cloud, G rain / dark), previous build
+Texture3D VolumeCur;      // current build
+SamplerState DataSampler; // bilinear clamp: the simulation is always read filtered
+float4 DomainCm;
+float4 RectPrevCm;
+float4 RectCurCm;
+float VolumeBlend;
+float VolumeWeight;
+float3 NoiseOffsetKm;
+
+// Tornadoes (see FAerosCloudTornado and Core/AerosFunnel.h)
+float4 TornadoA[4];   // ground km xyz, cloud base km
+float4 TornadoB[4];   // axis Bezier P1.xy, P2.xy (km offsets from the ground point)
+float4 TornadoC[4];   // top offset xy (km), Vmax (m/s), core radius (km)
+float4 TornadoD[4];   // K, spin phase, rope-out, sub-vortices
+float4 TornadoE[4];   // dust tint rgb, sub-vortex phase
+float4 TornadoF[4];   // fade
+uint NumTornadoes;
+uint TornadoDebug;
+
+// Rotating storms (see FAerosCloudStorm): wall cloud and striated updraft, growing with the mesocyclone
+float4 StormA[4];     // updraft ground km xyz, cloud base km above the ground
+float4 StormB[4];     // top km above the ground, tower radius km, lean xy (km per km of height)
+float4 StormC[4];     // wall cloud centre xy (world km), wall radius km, rotation 0-1
+float4 StormD[4];     // spin phase, striation 0-1, fade
+uint NumStorms;
+
+Texture3D ShapeNoise;     // RGBA: Perlin-Worley, Worley 8 / 16 / 32 cells (tileable, 128^3)
+Texture3D DetailNoise;    // RGBA: Worley 4 / 8 / 16 cells, Worley fbm (tileable, 32^3)
+SamplerState NoiseSampler;
+
+struct FAerosCloudSample
+{
+	float Density;   // 0-1 (extinction per km = Density * 80 * (1 + 3 * Dark))
+	float Dark;      // 0-1, rain greying
+	float Height;    // 0 at the cloud base, 1 at its top (ambient light)
+	float3 Tint;     // albedo tint (1 = cloud; earth or spray colour in a tornado's dust whirl)
+	float Puff;      // 0-1: how much of the density is billowed (cumulus, storm towers) rather than layered
+};
+
+float AerosCloudOctaves(float DistKm)
+{
+	// Detail octaves: 4 within ~2 km, 3 at ~4 km, 2 at ~8 km (half an octave further than before: the
+	// clouds read as smooth clay without their smaller billows)
+	return clamp(5.0 - log2(max(DistKm, 0.5)), 1.0, 4.0);
+}
+
+float AerosCloudStepKm(float DistKm)
+{
+	return clamp(0.06 + 0.012 * DistKm, 0.06, 0.5);
+}
+
+float AerosCloudExtinction(FAerosCloudSample S)
+{
+	return S.Density * 80.0 * (1.0 + 3.0 * S.Dark);
+}
+
+// Detail octave of index I: its mean when Octaves <= I, itself when Octaves >= I + 1.
+float AerosCloudOctave(float V, float Octaves, float I)
+{
+	return lerp(0.5, V, saturate(Octaves - I));
+}
+
+float3 AerosCloudVoxelUVW(float2 XYCm, float AltKm, float4 RectCm)
+{
+	return float3((XYCm - RectCm.xy) / RectCm.z + 0.5, AltKm / RectCm.w);
+}
+
+// Mirrors Aeros::Funnel::RadiusAtM (Core/AerosFunnel.h): condensation where K dp(r) >= rho g (base - h).
+// Km in, km out.
+float AerosFunnelRadiusKm(float Vmax, float RcKm, float BaseKm, float K, float HKm)
+{
+	float BelowM = max((BaseKm - max(HKm, 0.0)) * 1000.0, 1.0);
+	float Ratio = max(K, 0.0) * Vmax * Vmax / (9.81 * BelowM) - 1.0;
+	return Ratio > 0.0 ? max(RcKm, 0.001) * sqrt(Ratio) : 0.0;
+}
+
+// The funnel flares into the wall cloud just under the base: cap its radius (the wall cloud takes over).
+float AerosFunnelCapKm(float RcKm)
+{
+	return max(3.0 * RcKm, 0.15);
+}
+
+// Axis centre (world km, xy) of tornado i at height HKm above its ground point: cubic Bezier in xy over t = h / base.
+float2 AerosTornadoAxis(uint i, float HKm)
+{
+	float t = saturate(HKm / max(TornadoA[i].w, 0.05));
+	float u = 1.0 - t;
+	float2 Off = 3.0 * u * u * t * TornadoB[i].xy + 3.0 * u * t * t * TornadoB[i].zw + t * t * t * TornadoC[i].xy;
+	return TornadoA[i].xy + Off;
+}
+
+// Horizontal slope of the axis (km per km of height): to measure distances across a leaning funnel.
+float2 AerosTornadoAxisSlope(uint i, float HKm)
+{
+	float Base = max(TornadoA[i].w, 0.05);
+	float t = saturate(HKm / Base);
+	float u = 1.0 - t;
+	float2 dB = 3.0 * u * u * TornadoB[i].xy + 6.0 * u * t * (TornadoB[i].zw - TornadoB[i].xy) + 3.0 * t * t * (TornadoC[i].xy - TornadoB[i].zw);
+	return dB / Base;
+}
+
+// Wall cloud of tornado i: a lowered, rotating part of the base around the funnel's top.
+float AerosWallRadiusKm(uint i)
+{
+	return clamp(15.0 * TornadoC[i].w, 1.0, 2.0);
+}
+
+float AerosWallBottomKm(uint i)
+{
+	float Base = TornadoA[i].w;
+	float Strength = saturate(TornadoC[i].z / 60.0);
+	// 0.2-0.6 km lower than the base with strength, but never more than 30 % of the base height
+	return Base - min(lerp(0.2, 0.6, Strength) * Strength, 0.3 * Base);
+}
+
+// Outer radius (km) where the vortex's surface wind passes 30 m/s (the dust whirl): v = Vmax 2x / (1 + x^2).
+float AerosDustRadiusKm(uint i)
+{
+	float A = TornadoC[i].z / 30.0;
+	return A > 1.0 ? max(TornadoC[i].w, 0.005) * (A + sqrt(A * A - 1.0)) : 0.0;
+}
+
+// Radius (km) of what needs fine ray steps at height HKm: the funnel (and its sub-vortices) and the dust
+// whirl near the ground. The wall cloud is smooth: normal steps are enough there.
+float AerosTornadoFineBoundAtKm(uint i, float HKm)
+{
+	float RcKm = max(TornadoC[i].w, 0.005);
+	float Rf = min(AerosFunnelRadiusKm(TornadoC[i].z, RcKm, TornadoA[i].w, TornadoD[i].x, HKm), AerosFunnelCapKm(RcKm));
+	float Dust = HKm < 0.25 ? AerosDustRadiusKm(i) : 0.0;
+	float Sub = TornadoD[i].w > 0.0 ? RcKm * 1.0 : 0.0;
+	return max(Rf * 1.15, max(Dust, Sub)) + 0.03;
+}
+
+// Radius (km) of everything tornado i draws at height HKm (funnel + dust near the ground) plus a margin.
+float AerosTornadoBoundAtKm(uint i, float HKm)
+{
+	float RcKm = max(TornadoC[i].w, 0.005);
+	float Rf = min(AerosFunnelRadiusKm(TornadoC[i].z, RcKm, TornadoA[i].w, TornadoD[i].x, HKm), AerosFunnelCapKm(RcKm));
+	float Dust = HKm < 0.25 ? AerosDustRadiusKm(i) : 0.0;
+	float Sub = TornadoD[i].w > 0.0 ? RcKm * 1.0 : 0.0;
+	float Wall = HKm > AerosWallBottomKm(i) - 0.05 ? AerosWallRadiusKm(i) : 0.0;
+	return max(max(Rf * 1.15, Wall), max(Dust, Sub)) + 0.05;
+}
+
+// True when PosKm is inside tornado i's bounding volume (ground -> base + 0.6 km, around the leaning axis).
+bool AerosInTornadoBounds(uint i, float3 PosKm)
+{
+	float H = PosKm.z - TornadoA[i].z;
+	if (H < -0.05 || H > TornadoA[i].w + 0.6)
+	{
+		return false;
+	}
+	// Quick reject: a vertical cylinder around the whole leaning tornado (most cloud samples are far away)
+	float2 Mid = TornadoA[i].xy + 0.5 * TornadoC[i].xy;
+	float Lean = 0.5 * length(TornadoC[i].xy) + max(length(TornadoB[i].xy), length(TornadoB[i].zw - 0.5 * TornadoC[i].xy));
+	float RQuick = 2.3 + Lean;   // wall cloud (<= 2 km, ragged +10 %) + margin
+	if (dot(PosKm.xy - Mid, PosKm.xy - Mid) > RQuick * RQuick)
+	{
+		return false;
+	}
+	float2 C = AerosTornadoAxis(i, H);
+	float R = AerosTornadoBoundAtKm(i, H);
+	return dot(PosKm.xy - C, PosKm.xy - C) < R * R;
+}
+
+bool AerosNearTornado(float3 PosKm)
+{
+	for (uint i = 0; i < NumTornadoes; ++i)
+	{
+		float H = PosKm.z - TornadoA[i].z;
+		if (H < -0.05 || H > TornadoA[i].w + 0.05)
+		{
+			continue;
+		}
+		float2 C = AerosTornadoAxis(i, H);
+		float R = AerosTornadoFineBoundAtKm(i, H);
+		if (dot(PosKm.xy - C, PosKm.xy - C) < R * R)
+		{
+			return true;
+		}
+	}
+	return false;
+}
+
+// Conservative ray interval [t0, t1] (km) through tornado i's whole volume: a vertical cylinder that holds
+// the leaning axis and the widest part, between the ground and base + 0.6 km. Empty when t1 < t0.
+void AerosTornadoRayInterval(uint i, float3 OriginKm, float3 Dir, out float t0, out float t1)
+{
+	float RcKm = max(TornadoC[i].w, 0.005);
+	float2 Mid = TornadoA[i].xy + 0.5 * TornadoC[i].xy;
+	float Lean = 0.5 * length(TornadoC[i].xy) + max(length(TornadoB[i].xy), length(TornadoB[i].zw - 0.5 * TornadoC[i].xy));
+	float R = max(AerosFunnelCapKm(RcKm) * 1.15, max(AerosDustRadiusKm(i), RcKm)) + 0.05 + Lean;
+	t0 = 0.0;
+	t1 = 1e9;
+	// Slab in z
+	float Z0 = TornadoA[i].z - 0.05;
+	float Z1 = TornadoA[i].z + TornadoA[i].w + 0.05;
+	if (abs(Dir.z) > 1e-6)
+	{
+		float a = (Z0 - OriginKm.z) / Dir.z;
+		float b = (Z1 - OriginKm.z) / Dir.z;
+		t0 = max(t0, min(a, b));
+		t1 = min(t1, max(a, b));
+	}
+	else if (OriginKm.z < Z0 || OriginKm.z > Z1)
+	{
+		t1 = -1.0;
+		return;
+	}
+	// Circle in xy
+	float2 O = OriginKm.xy - Mid;
+	float2 D = Dir.xy;
+	float A = dot(D, D);
+	float B = dot(O, D);
+	float C = dot(O, O) - R * R;
+	if (A < 1e-10)
+	{
+		if (C > 0.0)
+		{
+			t1 = -1.0;
+		}
+		return;
+	}
+	float Disc = B * B - A * C;
+	if (Disc < 0.0)
+	{
+		t1 = -1.0;
+		return;
+	}
+	float S = sqrt(Disc);
+	t0 = max(t0, (-B - S) / A);
+	t1 = min(t1, (-B + S) / A);
+}
+
+// Rotating striation noise around tornado i's axis: the sample point is turned with the vortex, so the
+// pattern spins rigidly; stretched along the height. Smooth noise only (nothing under ~10 m).
+float AerosTornadoStriation(uint i, float2 Rel, float HKm, float Scale, float PhaseScale)
+{
+	float Ph = TornadoD[i].y * PhaseScale;
+	float c = cos(Ph);
+	float s = sin(Ph);
+	float2 R = float2(c * Rel.x + s * Rel.y, -s * Rel.x + c * Rel.y);
+	float3 Q = float3(R / Scale, HKm / (Scale * 4.0)) + float3(0.13, 0.71, 0.37) * float(i + 1);
+	return ShapeNoise.SampleLevel(NoiseSampler, Q, 1.0).r;
+}
+
+// Condensation funnel(s) of tornado i at PosKm: 0-1 density and a darkness.
+float AerosFunnelDensity(uint i, float3 PosKm, out float Dark)
+{
+	Dark = 0.0;
+	float H = PosKm.z - TornadoA[i].z;
+	float Base = TornadoA[i].w;
+	if (H < 0.0 || H > Base)
+	{
+		return 0.0;
+	}
+	float Vmax = TornadoC[i].z;
+	float RcKm = max(TornadoC[i].w, 0.005);
+	float K = TornadoD[i].x;
+	float2 C = AerosTornadoAxis(i, H);
+	float2 Rel = PosKm.xy - C;
+	float2 Slope = AerosTornadoAxisSlope(i, H);
+	float CosTilt = rsqrt(1.0 + dot(Slope, Slope));
+	float Dist = length(Rel) * CosTilt;
+
+	float Rf = min(AerosFunnelRadiusKm(Vmax, RcKm, Base, K, H), AerosFunnelCapKm(RcKm));
+	float NumSub = TornadoD[i].w;
+	// Sub-vortices merge back into one funnel as the tornado ropes out
+	float SubK = NumSub > 0.0 ? saturate(1.0 - TornadoD[i].z / 0.6) : 0.0;
+	float Dens = 0.0;
+	if (Rf > 0.0)
+	{
+		float n = AerosTornadoStriation(i, Rel, H, max(Rf * 1.5, 0.04), 1.0);
+		float RfMod = Rf * (1.0 + 0.2 * (n - 0.5));
+		float Skin = clamp(Rf * 0.1, 0.005, 0.015);
+		// With sub-vortices the parent stays a dense wedge (it was a faint veil: an EF5 looked like five
+		// thin ropes circling instead of a wedge)
+		Dens = smoothstep(RfMod, RfMod - Skin, Dist) * lerp(1.0, 0.85, SubK);
+	}
+	// Multi-vortex: suction vortices orbiting at the wedge's surface, seen at its foot (they fade out
+	// above a quarter of the base height, inside the condensation)
+	const float SubLow = 1.0 - smoothstep(0.08, 0.25, H / max(Base, 0.05));
+	for (int k = 0; k < 6; ++k)
+	{
+		if (float(k) >= NumSub || SubLow <= 0.0)
+		{
+			break;
+		}
+		float A = TornadoE[i].w + 6.2831853 * float(k) / NumSub;
+		float2 SubC = float2(cos(A), sin(A)) * max(0.7 * RcKm, Rf * 1.02);
+		float SubRc = RcKm * 0.2;
+		float SubRf = min(AerosFunnelRadiusKm(0.6 * Vmax, SubRc, Base, K, H), AerosFunnelCapKm(SubRc));
+		if (SubRf > 0.0)
+		{
+			float SubDist = length(Rel - SubC) * CosTilt;
+			float SubSkin = clamp(SubRf * 0.15, 0.003, 0.01);
+			Dens = max(Dens, smoothstep(SubRf, SubRf - SubSkin, SubDist) * SubK * SubLow);
+		}
+	}
+	Dark = 0.45 * Dens;
+	return Dens;
+}
+
+// Wall cloud: a bowl hanging under the base (lowest at the funnel, rising to the base at its rim), with a
+// ragged rim and spiral striations turning slower than the funnel.
+float AerosWallDensity(uint i, float3 PosKm)
+{
+	float H = PosKm.z - TornadoA[i].z;
+	float Base = TornadoA[i].w;
+	float Bottom = AerosWallBottomKm(i);
+	if (H < Bottom - 0.05 || H > Base + 0.05)
+	{
+		return 0.0;
+	}
+	float2 C = AerosTornadoAxis(i, Base);
+	float2 Rel = PosKm.xy - C;
+	float Rw = AerosWallRadiusKm(i);
+	float d = length(Rel);
+	float n = AerosTornadoStriation(i, Rel, H, 0.35, 0.15);
+	float Rim = Rw * (1.0 + 0.2 * (n - 0.5));
+	if (d > Rim)
+	{
+		return 0.0;
+	}
+	float x = saturate(d / Rim);
+	float LocalBottom = lerp(Bottom, Base, x * x) + (n - 0.5) * 0.06;
+	float Ang = atan2(Rel.y, Rel.x) - TornadoD[i].y * 0.15;
+	float Spiral = 0.5 + 0.5 * sin(3.0 * Ang + 6.0 * x);
+	// A soft underside (200 m): a 60 m skin under 80 m ray steps came out as stacked rings
+	float Dens = smoothstep(LocalBottom - 0.06, LocalBottom + 0.14, H) * (1.0 - smoothstep(0.7, 1.0, x));
+	return Dens * (0.45 + 0.15 * Spiral);   // lighter than the funnel, which stands out darker
+}
+
+// Dust whirl at the ground: where the vortex's surface wind passes ~30 m/s, low density, earth or spray tint.
+float AerosDustDensity(uint i, float3 PosKm)
+{
+	float H = PosKm.z - TornadoA[i].z;
+	float Vmax = TornadoC[i].z;
+	// 50-200 m high with the wind, and lower than a third of the cloud base; spray over water stays lower
+	float Spray = TornadoE[i].r > 0.7 ? 0.5 : 1.0;
+	float Top = min(lerp(0.05, 0.2, saturate(Vmax / 100.0)), 0.33 * TornadoA[i].w) * Spray;
+	if (H < 0.0 || H > Top)
+	{
+		return 0.0;
+	}
+	float2 Rel = PosKm.xy - AerosTornadoAxis(i, H);
+	float dM = length(Rel) * 1000.0;
+	float RcM = max(TornadoC[i].w * 1000.0, 5.0);
+	float X = dM / RcM;
+	float V = Vmax * 2.0 * X / (1.0 + X * X);   // Aeros::Funnel::TangentialWindMs
+	if (V < 30.0)
+	{
+		return 0.0;
+	}
+	float n = AerosTornadoStriation(i, Rel, H, 0.06, 1.0);
+	float Fall = 1.0 - smoothstep(0.3 * Top, Top, H);
+	return 0.03 * saturate((V - 30.0) / 20.0) * Fall * (0.5 + n);
+}
+
+// Density added by the tornadoes at PosKm (funnel, wall cloud, dust whirl; debug bounds with
+// r.AerosClouds.TornadoDebug). Tint is the albedo colour of what dominates (dust: earth or spray).
+float AerosTornadoDensity(float3 PosKm, out float Dark, out float3 Tint)
+{
+	float D = 0.0;
+	Dark = 0.0;
+	Tint = 1.0;
+	for (uint i = 0; i < NumTornadoes; ++i)
+	{
+		if (!AerosInTornadoBounds(i, PosKm))
+		{
+			continue;
+		}
+		if (TornadoDebug != 0u)
+		{
+			D = max(D, 0.25 * TornadoF[i].x);
+		}
+		float FDark;
+		float F = AerosFunnelDensity(i, PosKm, FDark) * TornadoF[i].x;
+		if (F > D)
+		{
+			D = F;
+			Dark = FDark;
+			Tint = 1.0;
+		}
+		float Wl = AerosWallDensity(i, PosKm) * TornadoF[i].x;
+		if (Wl > D)
+		{
+			D = Wl;
+			Dark = 0.35;
+			Tint = 1.0;
+		}
+		float Du = AerosDustDensity(i, PosKm) * TornadoF[i].x;
+		if (Du > D)
+		{
+			D = Du;
+			Dark = 0.0;
+			Tint = TornadoE[i].rgb;
+		}
+	}
+	return D;
+}
+
+// Wall cloud under a rotating storm: the base lowers under the updraft as the mesocyclone organises (a
+// bowl, lowest in its middle), with a ragged rim and spiral bands turning with the storm.
+float AerosStormWallDensity(float3 PosKm)
+{
+	float D = 0.0;
+	for (uint i = 0; i < NumStorms; ++i)
+	{
+		const float Rot = StormC[i].w * StormD[i].z;
+		if (Rot <= 0.01)
+		{
+			continue;
+		}
+		const float H = PosKm.z - StormA[i].z;
+		const float Base = StormA[i].w;
+		const float Depth = min(0.1 + 0.4 * Rot, 0.6 * Base);
+		if (H < Base - Depth - 0.1 || H > Base + 0.05)
+		{
+			continue;
+		}
+		const float2 Rel = PosKm.xy - StormC[i].xy;
+		const float Rw = StormC[i].z * (0.5 + 0.5 * Rot);
+		const float d = length(Rel);
+		if (d > 1.25 * Rw)
+		{
+			continue;
+		}
+		const float Ang = atan2(Rel.y, Rel.x) - StormD[i].x;
+		const float x = d / Rw;
+		const float Rim = 1.0 + 0.15 * sin(5.0 * Ang + 2.0 * x) + 0.08 * sin(11.0 * Ang);
+		const float xr = saturate(x / Rim);
+		if (xr >= 1.0)
+		{
+			continue;
+		}
+		const float LocalBottom = lerp(Base - Depth, Base, xr * xr);
+		const float Spiral = 0.5 + 0.5 * sin(3.0 * Ang + 7.0 * xr);
+		// A soft underside (~200 m) as the tornado's wall cloud: a thin skin under 80 m steps drew rings
+		const float W = smoothstep(LocalBottom - 0.06, LocalBottom + 0.16, H) * (1.0 - smoothstep(0.75, 1.0, xr));
+		D = max(D, W * (0.45 + 0.2 * Spiral) * saturate(Rot * 1.5));
+	}
+	return D;
+}
+
+// Striations of a rotating updraft: grooves wrapping the lower half of the tower (the "mothership" look
+// of a supercell, strongest on an LP), turning with the storm. A factor <= 1 on the voxel density; it fades
+// out beyond 15-30 km where ray steps (> 250 m) would alias the 450 m bands.
+float AerosStormStriation(float3 PosKm, float DistKm)
+{
+	float F = 1.0;
+	const float Far = 1.0 - smoothstep(15.0, 30.0, DistKm);
+	if (Far <= 0.0)
+	{
+		return F;
+	}
+	for (uint i = 0; i < NumStorms; ++i)
+	{
+		const float S = StormD[i].y * StormD[i].z;
+		if (S <= 0.01)
+		{
+			continue;
+		}
+		const float H = PosKm.z - StormA[i].z;
+		const float Base = StormA[i].w;
+		const float Hi = Base + 0.55 * max(StormB[i].x - Base, 1.0);
+		if (H < Base || H > Hi)
+		{
+			continue;
+		}
+		const float2 Axis = StormA[i].xy + StormB[i].zw * (H - Base);
+		const float2 Rel = PosKm.xy - Axis;
+		const float R = StormB[i].y;
+		const float d = length(Rel);
+		if (d > 1.4 * R)
+		{
+			continue;
+		}
+		const float Edge = smoothstep(0.45 * R, 0.85 * R, d) * (1.0 - smoothstep(1.15 * R, 1.4 * R, d));
+		const float Ang = atan2(Rel.y, Rel.x);
+		const float Band = 0.5 + 0.5 * sin(6.2831853 * (H - Base) / 0.45 + Ang + StormD[i].x);
+		const float Height = smoothstep(Base, Base + 0.4, H) * (1.0 - smoothstep(Hi - 1.0, Hi, H));
+		F *= 1.0 - 0.65 * S * Edge * Height * Far * Band * Band;
+	}
+	return F;
+}
+
+// Middle layer (2-7 km): altostratus (form 0), a thick grey sheet with a soft, slowly undulating base; altocumulus
+// (form 1), a thin layer of rounded cells ~0.5 km wide ("galets") with gaps of sky between them.
+float AerosMidDensity(float3 P, float AltKm, float4 La, float4 Lb, float Lod)
+{
+	const float Cover = La.r;
+	const float Base = La.g * 10.0;
+	const float Top = max(Lb.a * 10.0, Base + 0.25);
+	if (Cover < 1e-3 || AltKm < Base - 0.3 || AltKm > Top + 0.1)
+	{
+		return 0.0;
+	}
+	const float Form = La.b;
+	const float h = saturate((AltKm - Base) / (Top - Base));
+	// Base warped by a broad noise (+-0.3 km): an undulating underside, not a ruled plane
+	const float Warp = ShapeNoise.SampleLevel(NoiseSampler, P / 9.0 + float3(0.61, 0.17, 0.0), 3.0).r;
+	const float hw = saturate((AltKm - (Base + (Warp - 0.5) * 0.6)) / (Top - Base));
+	float As = 0.0;
+	if (Form < 0.95)
+	{
+		const float Mottle = ShapeNoise.SampleLevel(NoiseSampler, P / 5.0, 2.0 + Lod * 0.3).r;
+		As = smoothstep(0.0, 0.2, hw) * (1.0 - smoothstep(0.75, 1.0, h)) * saturate(Cover * 1.4 - (1.0 - Mottle) * 0.5);
+	}
+	float Ac = 0.0;
+	if (Form > 0.05)
+	{
+		// Cells flattened vertically (0.5 km wide, a few hundred metres thick), slight rows across the wind
+		const float3 Q = float3(P.xy / 4.0, P.z / 1.5);
+		const float Cells = ShapeNoise.SampleLevel(NoiseSampler, Q, 1.0 + Lod * 0.5).g;
+		const float Round = 1.0 - pow(abs(hw * 2.0 - 1.0), 2.0);
+		Ac = saturate((Cells * Round - (1.0 - Cover * 0.85)) * 3.0);
+	}
+	return lerp(As * 0.06, Ac * 0.35, Form);
+}
+
+// High layer (ice, 6-12 km): cirrus (form 0.5) as fibres stretched along the upper wind, cirrostratus (form 0)
+// as a faint veil, cirrocumulus (form 1) as tiny grains. Thin: the sun shows through (optical depth < 1).
+float AerosHighDensity(float3 P, float AltKm, float4 Lb, float Lod)
+{
+	const float Cover = Lb.r;
+	const float Base = Lb.g * 16.0;
+	const float Form = Lb.b;
+	const float Thick = lerp(1.5, 0.4, saturate(Form * 2.0 - 1.0)) * lerp(1.0, 0.7, saturate(Form * 2.0));
+	if (Cover < 1e-3 || AltKm < Base - 0.2 || AltKm > Base + Thick + 0.2)
+	{
+		return 0.0;
+	}
+	const float h = saturate((AltKm - Base) / Thick);
+	const float Profile = smoothstep(0.0, 0.3, h) * (1.0 - smoothstep(0.6, 1.0, h));
+	// Coordinates along / across the upper wind: fibres 10-20 km long, a few hundred metres wide
+	const float2 W = HighWindDir;
+	const float Along = dot(P.xy, W), Across = dot(P.xy, float2(-W.y, W.x));
+	const float Patch = ShapeNoise.SampleLevel(NoiseSampler, float3(Along / 40.0, Across / 25.0, 0.3), 3.0).r;
+	const float Fibre = ShapeNoise.SampleLevel(NoiseSampler, float3(Along / 24.0, Across / 2.5, AltKm / 3.0 + Along * 0.01), 0.5 + Lod * 0.5).r;
+	const float Ci = saturate((Fibre * 0.7 + Patch * 0.5) - (1.15 - Cover)) * 2.0;
+	const float Cs = saturate(Cover * 1.2 - (1.0 - Patch) * 0.6);
+	const float Grains = ShapeNoise.SampleLevel(NoiseSampler, P / 1.2, Lod * 0.5).b;
+	const float Cc = saturate((Grains * (0.6 + 0.6 * Patch)) - (1.1 - Cover * 0.6)) * 3.0;
+	float D = Form < 0.5 ? lerp(Cs * 0.004, Ci * 0.012, Form * 2.0) : lerp(Ci * 0.012, Cc * 0.02, Form * 2.0 - 1.0);
+	return D * Profile;
+}
+
+FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
+{
+	FAerosCloudSample Out;
+	Out.Density = 0.0;
+	Out.Dark = 0.0;
+	Out.Height = 0.5;
+	Out.Tint = 1.0;
+	Out.Puff = 0.0;
+
+	const float AltKm = PosKm.z;
+	const float3 P = PosKm - NoiseOffsetKm;
+	const float2 XYCm = PosKm.xy * 1e5;
+
+	const float2 MapUV = (XYCm - DomainCm.xy) / DomainCm.zw + 0.5;
+	const float4 Wx = WeatherMap.SampleLevel(DataSampler, MapUV, 0);
+	const float4 Sx = ShapeMap.SampleLevel(DataSampler, MapUV, 0);
+	const float4 La = LayerMapA.SampleLevel(DataSampler, MapUV, 0);
+	const float4 Lb = LayerMapB.SampleLevel(DataSampler, MapUV, 0);
+
+	// Voxel coverage of this point (fades out over the last 12.5 % of the grid).
+	const float3 UnwarpedUVW = AerosCloudVoxelUVW(XYCm, AltKm, RectCurCm);
+	const float2 EdgeUV = abs(UnwarpedUVW.xy - 0.5) * 2.0;
+	const float VoxIn = VolumeWeight * (1.0 - smoothstep(0.875, 1.0, max(EdgeUV.x, EdgeUV.y)));
+
+	const float cover   = saturate(Wx.r);
+	const float baseKm  = Wx.g * 5.0;
+	const float topKm   = max(Wx.b * 16.0, baseKm + 0.25);
+	const float anvilCv = Sx.r;
+	const float updraft = Sx.g;
+	const float gust    = Sx.b;
+	const float conv    = Sx.a;
+
+	float TornadoDark = 0.0;
+	float3 TornadoTint = 1.0;
+	const float TornadoDens = NumTornadoes > 0u ? AerosTornadoDensity(PosKm, TornadoDark, TornadoTint) : 0.0;
+	const float StormWallDens = NumStorms > 0u ? AerosStormWallDensity(PosKm) : 0.0;
+
+	// Nothing here: no 2D cloud, no rain, no anvil, no shelf, outside the voxel grid, no tornado, no wall cloud.
+	if (cover < 1e-3 && Wx.a < 1e-3 && anvilCv < 1e-3 && gust < 1e-3 && VoxIn < 1e-3 && TornadoDens <= 0.0 && StormWallDens <= 0.0 && La.r < 1e-3 && Lb.r < 1e-3)
+	{
+		return Out;
+	}
+
+	// Level of detail as a continuous mip offset (0 near, 3 far) for the smooth noises.
+	const float Lod = 4.0 - Octaves;
+
+	// Smooth shape noises (warps and lobes): texels of ~260 m and more (a warp driven by fine detail
+	// glitters). The box-filtered mips lose contrast, so it is stretched back around the mean.
+	const float ShapeMip = 2.5 + Lod * (1.0 / 3.0);
+	const float N = saturate(0.5 + (ShapeNoise.SampleLevel(NoiseSampler, P / 6.0, ShapeMip).r - 0.5) * 1.6);
+	const float W = saturate(0.5 + (ShapeNoise.SampleLevel(NoiseSampler, P / 9.0 + float3(0.37, 0.11, 0.53), ShapeMip).r - 0.5) * 1.6);
+
+	// Bubbles: Worley 375 / 190 / 95 m (3 km tiles), each octave fading to its mean with distance: the
+	// size of a cumulus's billows (750 m ones made clay-like lumps). The sun's march reads 2 octaves, so
+	// the billows get their own shadows.
+	const float3 B3 = ShapeNoise.SampleLevel(NoiseSampler, P / 3.0, Lod * 0.5).gba;
+	const float BubblesRaw = (AerosCloudOctave(B3.x, Octaves, 0.0) * 0.5
+		+ AerosCloudOctave(B3.y, Octaves, 1.0) * 0.35
+		+ AerosCloudOctave(B3.z, Octaves, 2.0) * 0.15);
+	const float bubbles = saturate(0.5 + (BubblesRaw - 0.5) * 1.9);   // the weighted sum is narrower than one channel
+
+	// Fine detail near the camera only: Worley 125 / 62 m (1 km tiles), fully on under ~1.4 km, gone by
+	// ~2.8 km (Octaves 4 -> 3). Mean-zero, and strongest on thin parts, so it sculpts the edges without
+	// changing the average density (no flicker in the mean).
+	const float FineK = saturate(Octaves - 3.0);
+	float FineMod = 0.0;
+	if (FineK > 0.0)
+	{
+		const float2 Fine = DetailNoise.SampleLevel(NoiseSampler, P, 0).gb;
+		FineMod = (dot(Fine, float2(0.6, 0.4)) - 0.5) * FineK;
+	}
+
+	// Erosion (Worley fbm, 4 km tiles) and ice fibres (16 x 16 x 3 km tiles).
+	const float E = AerosCloudOctave(DetailNoise.SampleLevel(NoiseSampler, P / 4.0, 0).a, Octaves, 1.0);
+	const float fib = DetailNoise.SampleLevel(NoiseSampler, P * float3(1.0 / 16.0, 1.0 / 16.0, 1.0 / 3.0), 0).r;
+
+	// Detail erosion (Nubis): a Worley fbm of 300 / 150 / 75 m carving the soft skin of convective clouds,
+	// billows on top (the bumps survive), wisps at the base (the bumps are eaten). It sets the outline: the
+	// skin was smooth, and the clouds read as clay or cotton. Fades out by ~10 km (Octaves 1.5).
+	// Sampled only in a cloud's skin (0 < density < 1): not in clear air nor in a solid core.
+	const float DetailK = saturate(Octaves - 1.5);
+	float DetailFbm = -1.0;
+	const float lowFbm = N;
+	const float warpY  = W;
+	const float h       = saturate((AltKm - baseKm) / (topKm - baseKm));
+	const float highMod = lerp(E, 1.0 - E, saturate(h * 3.0));   // wispy base, billowy top
+
+	// --- 2D cumulus field: 1.1 km cells, one cloud per cell with probability = cover.
+	const float towerK  = smoothstep(0.3, 0.7, conv);
+	const float lowForm = La.a;                                   // 0 St, 0.5 Sc, 1 Cu
+	const float cuK     = max(smoothstep(0.6, 0.9, lowForm), towerK);
+	// Cumulus depth from the simulation (humilis / mediocris / congestus), not from the cover
+	const float cuDepth = max(topKm - baseKm, 0.25);
+	// Lobes: a smooth noise (~400 m) bulging or pinching the outline at every height, so a cumulus is a
+	// cluster of bulges and towers rather than one rounded cushion
+	const float Lobe = saturate(0.5 + (ShapeNoise.SampleLevel(NoiseSampler, P / 3.0 + float3(0.21, 0.67, 0.13), ShapeMip - 0.5).r - 0.5) * 1.8);
+	float shape = -1.0;   // 1 at a cloud centre, 0 on its outline, < 0 outside
+	if (cover > 1e-3 && cuK > 0.0 && AltKm >= baseKm && AltKm <= baseKm + cuDepth)
+	{
+		const float2 q = P.xy / 1.1 + float2(lowFbm - 0.5, warpY - 0.5) * 0.6;
+		const float2 qi = floor(q);
+		[unroll] for (int j = -1; j <= 1; j++)
+		{
+			[unroll] for (int i = -1; i <= 1; i++)
+			{
+				const float2 c = qi + float2(i, j);
+				const float3 r = frac(sin(float3(dot(c, float2(127.1, 311.7)), dot(c, float2(269.5, 183.3)), dot(c, float2(419.2, 371.9)))) * 43758.5453);
+				const float grow = saturate((cover * 1.1 - r.z) / 0.12);
+				float topCell = baseKm + cuDepth * (0.45 + 0.55 * frac(r.y * 7.13)) * (0.35 + 0.65 * grow);
+				topCell -= (topCell - baseKm) * 0.4 * (1.0 - bubbles);
+				if (grow > 0.0 && AltKm <= topCell)
+				{
+					const float hc = saturate((AltKm - baseKm) / max(topCell - baseKm, 0.1));
+					// Narrowing upward (cauliflower top, not a dome on a cylinder), outline bulged by the lobes
+					const float side = sqrt(saturate(1.0 - hc * hc)) * (0.6 + 0.8 * Lobe) * (0.75 + 0.25 * smoothstep(0.0, 0.2, hc));
+					const float2 center = c + 0.2 + 0.6 * r.xy;
+					float radius = ((0.3 + 0.35 * cover) * (0.7 + 0.6 * r.x) * side + updraft * 0.4) * grow;
+					radius *= lerp(1.0, 0.75 + 0.5 * lowFbm, towerK);
+					shape = max(shape, 1.0 - length(q - center) / max(radius, 0.01));
+				}
+			}
+		}
+	}
+
+	// Nubis-style carving on a solid core; far away the field melts into a soft coverage.
+	const float baseCut = saturate((AltKm - baseKm) / 0.08);
+	// The outline itself is billowed: the cell's round profile eaten by a Perlin-Worley noise (300-600 m
+	// bulges), then a wide band where the bubbles set the surface (a round, solid cell gave smooth domes)
+	const float PWOutline = shape > -0.6 ? ShapeNoise.SampleLevel(NoiseSampler, P / 2.5 + float3(0.43, 0.29, 0.71), Lod * 0.5).r : 0.5;
+	float cv = saturate((shape - (1.0 - PWOutline) * 0.35) * 1.4 + 0.35) * baseCut;
+	const float farK = smoothstep(30.0, 70.0, DistKm);
+	const float cvFar = saturate(cover * 1.4 - (1.0 - lowFbm) * 0.6) * baseCut * step(AltKm, baseKm + cuDepth);
+	cv = lerp(cv, cvFar, farK);
+	// Less of a solid core (it made cotton balls): the bubbles carve deeper, the core only keeps the
+	// middle of a cloud from flickering
+	// Crisp billowed surface on the upper cloud (steep density ramp), soft ragged base
+	float cloud = saturate((bubbles - (1.0 - cv) * 1.25 - highMod * 0.3) * lerp(1.8, 3.0, saturate(h * 1.5)) + cv * 0.4 - 0.1);
+	cloud *= lerp(smoothstep(0.25, 0.45, cv), saturate(cv * 2.0), farK);
+	cloud = saturate(cloud + FineMod * 0.6 * saturate(1.5 - cloud * 1.5) * step(1e-3, cloud));
+	{
+		const float hb = saturate((AltKm - baseKm) / max(cuDepth, 0.25));
+		if (DetailK > 0.0 && cloud > 0.0 && cloud < 1.0)
+		{
+			const float3 D3 = DetailNoise.SampleLevel(NoiseSampler, P / 1.2, Lod * 0.5).gba;
+			DetailFbm = D3.x * 0.625 + D3.y * 0.25 + D3.z * 0.125;
+			const float Er = lerp(DetailFbm, 1.0 - DetailFbm, saturate(hb * 5.0)) * 0.45 * DetailK;
+			cloud = saturate((cloud - Er) / max(1.0 - Er, 0.1));
+		}
+	}
+	cloud *= cuK;
+	const float cumulusD = cloud;
+
+	// --- Low sheets: stratus (form 0, a uniform grey layer with a ragged base), stratocumulus (0.5, a layer
+	// broken into rolls / cells ~1.5 km wide with gaps), nimbostratus (form 0, deep, from the weather map top)
+	if (cuK < 1.0 && cover > 1e-3 && AltKm >= baseKm - 0.15 && AltKm <= topKm + 0.1)
+	{
+		const float hs = saturate((AltKm - baseKm) / max(topKm - baseKm, 0.2));
+		const float Rag = (lowFbm - 0.5) * 0.25;   // ragged base and top (+-120 m)
+		const float Layer = smoothstep(-0.05, 0.12, AltKm - baseKm - Rag) * (1.0 - smoothstep(0.8, 1.0, hs + Rag));
+		const float ScCells = ShapeNoise.SampleLevel(NoiseSampler, float3(P.xy / 12.0, P.z / 3.0), ShapeMip - 1.0).g;
+		const float ScK = saturate(1.0 - abs(lowForm - 0.5) * 4.0);   // 1 at Sc, 0 at St and Cu
+		const float StSheet = saturate(cover * 1.3 - (1.0 - lowFbm) * 0.35);
+		const float ScSheet = saturate((ScCells * 0.75 + lowFbm * 0.35) - (1.05 - cover * 0.9)) * 2.5;
+		const float Sheet = Layer * lerp(StSheet * 0.35, ScSheet * 0.5, ScK);
+		cloud = max(cloud, Sheet * (1.0 - cuK));
+	}
+
+	// --- Middle and high layers
+	const float midD = AerosMidDensity(P, AltKm, La, Lb, Lod);
+	const float highD = AerosHighDensity(P, AltKm, Lb, Lod);
+
+	// --- 2D anvil: flat top at the tropopause, ragged base and edges.
+	const float anvilBase = 12.4 - (0.5 + 2.0 * anvilCv) * (0.75 + 0.5 * lowFbm);
+	const float anvilBand = saturate((AltKm - anvilBase) / 0.6) * saturate((12.4 - AltKm) / 0.25);
+	const float anvil = anvilBand * saturate((anvilCv * 1.5 - (1.0 - lowFbm) * 0.6 - (1.0 - fib) * 0.35) * 2.0);
+
+	// --- Shelf cloud: layered wedge between 0.4 and 1.9 km along the gust front.
+	const float shelfBand = saturate((AltKm - 0.45) / 0.08) * saturate((1.9 - AltKm) / 0.6);
+	const float layers = 0.6 + 0.4 * sin(AltKm * 38.0 + lowFbm * 5.0);
+	const float shelf = gust * shelfBand * layers * saturate(lowFbm * 1.5 - 0.2);
+
+	// --- Voxel grid, read through a smooth domain warp (+-0.8 km), and a vertical warp aloft
+	// (+-0.5 / +-0.2 km above 6-9 km: the anvil top swells instead of being a flat plate).
+	float vox = 0.0;
+	float voxRaw = 0.0;
+	float voxDark = 0.0;
+	if (VoxIn > 1e-3)
+	{
+		const float2 WarpC = float2(N, W) - 0.5;
+		const float2 WarpCm = WarpC * 160000.0;
+		const float AltWarped = AltKm + dot(WarpC, float2(1.0, 0.4)) * saturate((AltKm - 6.0) / 3.0);
+		const float3 UVWPrev = AerosCloudVoxelUVW(XYCm + WarpCm, AltWarped, RectPrevCm);
+		const float4 VC = VolumeCur.SampleLevel(DataSampler, AerosCloudVoxelUVW(XYCm + WarpCm, AltWarped, RectCurCm), 0);
+		float4 VP = VolumePrev.SampleLevel(DataSampler, UVWPrev, 0);
+		// The previous grid may be centred elsewhere: outside it the clamp sampler would extrude
+		// its border into straight walls, so blend from the current grid only there.
+		const float2 PrevEdge = abs(UVWPrev.xy - 0.5) * 2.0;
+		VP = lerp(VP, VC, smoothstep(0.95, 1.0, max(PrevEdge.x, PrevEdge.y)));
+		voxRaw = lerp(VP.r, VC.r, VolumeBlend);
+		voxDark = lerp(VP.g, VC.g, VolumeBlend);
+		const float iceK = smoothstep(9.0, 11.5, AltKm);
+		const float voxCv = saturate(voxRaw * 2.0);
+		float voxCu = saturate((bubbles - (1.0 - voxCv) * 1.2 - highMod * 0.1) * 2.0 + voxCv * 0.6 - 0.1);
+		voxCu *= smoothstep(0.15, 0.35, voxCv);
+		voxCu = saturate(voxCu + FineMod * 0.3 * saturate(1.5 - voxCu * 1.5) * step(1e-3, voxCu));
+		if (DetailK > 0.0 && voxCu > 0.0 && voxCu < 1.0)   // billowed storm towers too
+		{
+			if (DetailFbm < 0.0)
+			{
+				const float3 D3 = DetailNoise.SampleLevel(NoiseSampler, P / 1.2, Lod * 0.5).gba;
+				DetailFbm = D3.x * 0.625 + D3.y * 0.25 + D3.z * 0.125;
+			}
+			const float Er = (1.0 - DetailFbm) * 0.45 * DetailK;
+			voxCu = saturate((voxCu - Er) / max(1.0 - Er, 0.1));
+		}
+		const float voxIce = saturate((voxRaw - (1.0 - lowFbm) * 0.2 - (1.0 - fib) * 0.12) * 2.5);
+		vox = lerp(voxCu, voxIce, iceK);
+		if (NumStorms > 0u)
+		{
+			vox *= AerosStormStriation(PosKm, DistKm);
+		}
+	}
+
+	// --- Rain below the cloud base: a thin grey veil.
+	const float voxRainAmt = voxDark * (1.0 - saturate(voxRaw * 8.0));
+	const float rainBelow = 1.0 - smoothstep(baseKm - 0.1, baseKm + 0.1, AltKm);
+	const float rainVeil = lerp(saturate(Wx.a * 1.2) * rainBelow, voxRainAmt, VoxIn) * (0.55 + 0.45 * lowFbm) * 0.004;
+
+	const float full2D = max(cloud, max(anvil, shelf * 0.9));
+	const float cumulusOnly = cloud * (1.0 - smoothstep(0.2, 0.4, conv));
+	float density = lerp(full2D, max(cumulusOnly, vox), VoxIn);
+	density = max(density, max(midD, highD));
+	const float rainDark = saturate(Wx.a * 1.2) * (1.0 - smoothstep(4.0, 7.0, AltKm));
+	float dark = lerp(rainDark, max(rainDark * 0.4, voxDark), VoxIn);
+	dark = lerp(dark, 1.0, saturate(rainVeil * 400.0 * (1.0 - saturate(density * 20.0))));
+	density = max(density, rainVeil);
+	if (StormWallDens > density)
+	{
+		dark = max(dark, 0.35);
+	}
+	density = max(density, StormWallDens);
+	if (TornadoDens > density)
+	{
+		dark = max(dark, TornadoDark);
+		Out.Tint = TornadoTint;
+	}
+	density = max(density, TornadoDens);
+
+	Out.Density = density;
+	Out.Puff = saturate(max(cumulusD, vox * VoxIn) / max(density, 1e-4));
+	Out.Dark = dark;
+	Out.Height = h;
+	return Out;
+}
