@@ -16,11 +16,14 @@ struct FAerosCloudHistory
 {
 	TRefCountPtr<IPooledRenderTarget> Color;
 	TRefCountPtr<IPooledRenderTarget> Depth;
+	TRefCountPtr<IPooledRenderTarget> Air;
+	FVector4f AirRect = FVector4f(0,0,0,0);
 	FMatrix ViewProj = FMatrix::Identity;
 	double Time = -1.0;
 	FVector ViewOrigin = FVector::ZeroVector;
 	float Blend = 1.f;
 	uint32 LastFrame = 0;
+	int32 Preview = 0;
 };
 
 /**

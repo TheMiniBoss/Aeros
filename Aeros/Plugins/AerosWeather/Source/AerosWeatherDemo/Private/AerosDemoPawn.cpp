@@ -2,6 +2,7 @@
 
 #include "AerosDemoPawn.h"
 #include "AerosDemoHUD.h"
+#include "AerosPauseInput.h"
 #include "AerosDemoGameMode.h"
 #include "AerosWeatherSubsystem.h"
 #include "AerosWeatherRadar.h"
@@ -113,10 +114,11 @@ void AAerosDemoPawn::Tick(float DeltaSeconds)
 		bWasPausedBeforeMenu = Sub && Sub->IsPaused();
 		if (Sub) Sub->SetPaused(true);
 		bPauseMenu = true;
+		AerosPauseInput::SetFreeCursor(PC, true);
 		PauseIndex = 0;
 		return;
 	}
-	HandleMovement(PC, DeltaSeconds);
+	if (!PC->bShowMouseCursor) HandleMovement(PC, DeltaSeconds);
 	HandleHotkeys(PC);
 }
 
@@ -135,11 +137,13 @@ void AAerosDemoPawn::TickPauseMenu(APlayerController* PC)
 	{
 		bPauseMenu = false;
 		if (Sub) Sub->SetPaused(bWasPausedBeforeMenu);
+		AerosPauseInput::SetFreeCursor(PC, bWasPausedBeforeMenu);
 		return;
 	}
 	if (!Pressed({ EKeys::Enter, EKeys::SpaceBar })) return;
 	bPauseMenu = false;
 	if (Sub) Sub->SetPaused(false);
+	AerosPauseInput::SetFreeCursor(PC, false);
 	if (PauseIndex == 1)
 	{
 		if (IsTourRunning()) StopTour();
@@ -339,6 +343,7 @@ void AAerosDemoPawn::HandleHotkeys(APlayerController* PC)
 	if (Pressed({ EKeys::P }))
 	{
 		Sub->SetPaused(!Sub->IsPaused());
+		AerosPauseInput::SetFreeCursor(PC, Sub->IsPaused());
 		Notify(Sub->IsPaused() ? TEXT("Weather paused") : TEXT("Weather running"));
 	}
 	const FAerosDateTime Now = Sub->GetDateTime();
@@ -352,7 +357,7 @@ void AAerosDemoPawn::HandleHotkeys(APlayerController* PC)
 	{
 		for (TActorIterator<AAerosWeatherRadar> It(GetWorld()); It; ++It)
 		{
-			const EAerosRadarProduct Next = static_cast<EAerosRadarProduct>((int32(It->Product) + 1) % 4);
+			const EAerosRadarProduct Next = static_cast<EAerosRadarProduct>((int32(It->Product) + 1) % (int32(EAerosRadarProduct::Outflow) + 1));
 			It->SetProduct(Next);
 			Notify(FString::Printf(TEXT("Radar: %s"), *StaticEnum<EAerosRadarProduct>()->GetDisplayNameTextByValue(int64(Next)).ToString()));
 		}
@@ -397,7 +402,7 @@ void AAerosDemoPawn::FlyToNearestStorm()
 //  Guided tour
 // =====================================================================
 
-void AAerosDemoPawn::TeleportLookAt(const FVector& InLocation, const FVector& InTarget)
+void AAerosDemoPawn::TeleportLookAt(const FVector& InLocation, const FVector& InTarget, bool bWorldHeight)
 {
 	// Tour heights are meant above flat ground: on the landscape, keep the camera (and its target) at
 	// least that high above the relief
@@ -405,11 +410,11 @@ void AAerosDemoPawn::TeleportLookAt(const FVector& InLocation, const FVector& In
 	for (TActorIterator<AAerosDemoTerrain> It(GetWorld()); It; ++It)
 	{
 		const double Ground = It->GetGroundZ(Location.X, Location.Y);
-		const double Lift = FMath::Max(Ground + FMath::Max(InLocation.Z, 2000.0) - Location.Z, 0.0);
+		const double Lift = FMath::Max(Ground + (bWorldHeight ? 2000.0 : FMath::Max(InLocation.Z, 2000.0)) - Location.Z, 0.0);
 		if (Lift > 0.0 && InLocation.Z < 1000000.0) // not for the high views (15 km)
 		{
 			Location.Z += Lift;
-			Target.Z += Lift;
+			if (!bWorldHeight) Target.Z += Lift;
 		}
 		break;
 	}
@@ -541,6 +546,23 @@ void AAerosDemoPawn::TickTour(float DeltaSeconds)
 
 	// One screenshot near the end of each step (HUD included, so the explanation is in the picture)
 	bool bLightningNow = false;
+	// Optional repeatable cloud-to-ground strike after night exposure settles.
+	if (Step.bShotOnLightning && TourTime >= 3.f && TourTime - DeltaSeconds < 3.f &&
+		FParse::Param(FCommandLine::Get(), TEXT("AerosTourStrike")))
+	{
+		FAerosLightningStrike Strike;
+		Strike.Sequence = 42;
+		Strike.Location = GetActorLocation() + GetControlRotation().Vector().GetSafeNormal2D() * 650000.0;
+		FAerosStormData Parent;
+		if (UAerosWeatherSubsystem* Weather = UAerosWeatherSubsystem::Get(this);
+			Weather && Weather->GetNearestStorm(Strike.Location, Parent, 25.f))
+		{
+			Strike.StormId = Parent.Id;
+			Strike.Location = Parent.UpdraftLocation + (Strike.Location - Parent.UpdraftLocation).GetClampedToMaxSize(250000.0);
+		}
+		if (AAerosLightningFlash* Flash = GetWorld()->SpawnActor<AAerosLightningFlash>())
+			Flash->Fire(Strike, GetActorLocation());
+	}
 	if (Step.bShotOnLightning && !bTourShotTaken && TourTime > 2.f)
 	{
 		for (TActorIterator<AAerosLightningFlash> It(GetWorld()); It; ++It)
@@ -597,6 +619,10 @@ void AAerosDemoPawn::TickTour(float DeltaSeconds)
 	TourTitle = Tour[TourStep].Title;
 	TourCaption = Tour[TourStep].Caption;
 	if (Tour[TourStep].Enter) Tour[TourStep].Enter();
+	// Apply the forced scale on the transition frame too. Otherwise the
+	// preset's default x60 causes a one-frame jump during slow-motion tests.
+	if (TourStep > 0 && FParse::Value(FCommandLine::Get(), TEXT("AerosTourTimeScale="), ForcedScale) && ForcedScale > 0.f)
+		if (auto* Weather = UAerosWeatherSubsystem::Get(this)) Weather->SetTimeScale(ForcedScale);
 }
 
 void AAerosDemoPawn::BuildTour()
@@ -604,6 +630,26 @@ void AAerosDemoPawn::BuildTour()
 	Tour.Reset();
 	UAerosWeatherSubsystem* Sub = UAerosWeatherSubsystem::Get(this);
 	if (!Sub) return;
+	// Reproducible, isolated screenshots for the shader profiles (no interactive changes).
+	if (bQuitAfterTour && FParse::Param(FCommandLine::Get(), TEXT("AerosCloudGallery")))
+	{
+		for (int32 Profile = 1; Profile <= 13; ++Profile)
+		{
+			FTourStep& Shot = Tour.AddDefaulted_GetRef();
+			Shot.Duration = 3.f;
+			Shot.Shot = FString::Printf(TEXT("Cloud_%02d"), Profile);
+			Shot.Title = Shot.Shot;
+			Shot.Enter = [this, Sub, Profile]()
+			{
+				Sub->SetTimeScale(1.f);
+				if (APlayerController* PC = Cast<APlayerController>(GetController()))
+					PC->ConsoleCommand(FString::Printf(TEXT("r.AerosClouds.Preview %d"), Profile));
+				const double LookKm = Profile == 8 ? 16.0 : (Profile >= 4 && Profile <= 6) || Profile >= 12 ? 9.0 : 5.0;
+				TeleportLookAt(FVector(0, 0, 40000), FVector(1000000, 0, LookKm * 100000));
+			};
+		}
+		return;
+	}
 	const int32 NumSteps = 12;
 	auto Title = [NumSteps](int32 K, const TCHAR* Name) { return FString::Printf(TEXT("Visite %d/%d : %s"), K, NumSteps, Name); };
 	auto Forward = [this]() { return GetControlRotation().Vector().GetSafeNormal2D(); };
@@ -722,7 +768,17 @@ void AAerosDemoPawn::BuildTour()
 	S.Enter = [this, Sub]()
 	{
 		Sub->SetTimeScale(60.f);
-		if (AAerosTornado* T = Sub->ForceTornado(-1))
+		// Prefer a lowland inflow for the tour. A camera on a ridge can be
+		// inside the updraft even when the tornado itself is in the valley.
+		float BestScore = -1.e9f;
+		int32 StormId = -1;
+		for (const FAerosStormData& Candidate : Sub->GetStorms())
+		{
+			const float Elevation = Sub->GetWeatherAtLocation(Candidate.UpdraftLocation).Elevation;
+			const float Score = Candidate.Intensity + Candidate.Mesocyclone - FMath::Max(Elevation, 0.f) * 0.0015f;
+			if (Score > BestScore) { BestScore = Score; StormId = Candidate.Id; }
+		}
+		if (AAerosTornado* T = Sub->ForceTornado(StormId))
 		{
 			// The funnel grows down over the first ~12 % of the life (half a minute): the 10 s step shows a
 			// mature tornado unless -AerosTornadoAge asks for another stage
@@ -746,7 +802,7 @@ void AAerosDemoPawn::BuildTour()
 				const double Base = FMath::Max(At.Z, SeaZ);
 				FVector Side = FVector(T->TrackVelocity.Y, -T->TrackVelocity.X, 0.0).GetSafeNormal();
 				if (Side.IsNearlyZero()) Side = FVector(1, 0, 0);
-				TeleportLookAt(FVector(At.X, At.Y, Base) + Side * DistCm + FVector(0, 0, AltCm), FVector(At.X, At.Y, Base + LookCm));
+				TeleportLookAt(FVector(At.X, At.Y, Base) + Side * DistCm + FVector(0, 0, AltCm), FVector(At.X, At.Y, Base + LookCm), true);
 			}
 		}
 	};

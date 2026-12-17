@@ -55,6 +55,7 @@ struct FAerosCell
 	float Eta = 0.f;       // m sea level anomaly on ocean cells (tsunami, storm surge)
 	float MU = 0.f, MV = 0.f; // m2/s ocean volume flux (tsunami / surge solver)
 	float Dust = 0.f;      // g/m2 airborne mineral dust (boundary layer)
+	float Fire = 0.f, Burn = 0.f, Smoke = 0.f, Slide = 0.f;
 	float Ash = 0.f;       // g/m2 airborne volcanic ash (plume level, moves with 500 hPa wind)
 	float AshDepth = 0.f;  // mm ash on the ground
 
@@ -73,12 +74,14 @@ struct FAerosCell
 	float LapseRate75 = 6.5f;
 	float W = 0.f;             // m/s updraft core
 	float PrecipRate = 0.f;    // mm/h at ground
+	float EvaporatedRate = 0.f; // mm/h lost below cloud base
 	float Hail = 0.f;          // mm at ground
 	float DBZ = -32.f;
 	float CloudCover = 0.f, CloudBase = 1500.f, CloudTop = 2000.f;   // low / vertical layer (Core/AerosCloudTypes.h)
 	float LowForm = 1.f;                                              // 0 sheet (St, Ns) .. 0.5 Sc .. 1 cells (Cu)
 	float MidCover = 0.f, MidBase = 3000.f, MidTop = 3500.f, MidForm = 0.f;      // As (0) .. Ac (1)
 	float HighCover = 0.f, HighBase = 8000.f, HighTop = 9000.f, HighForm = 0.5f; // Cs (0) .. Ci (0.5) .. Cc (1)
+	float Lens = 0.f, Turrets = 0.f, Tufts = 0.f, Hooks = 0.f;
 	float Div = 0.f, Div850 = 0.f, Vort = 0.f;
 	float Lightning = 0.f;     // flashes/min
 	float Visibility = 20000.f;

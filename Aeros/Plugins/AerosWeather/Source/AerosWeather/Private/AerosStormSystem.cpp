@@ -43,6 +43,7 @@ namespace AerosStormSystemInternal
 AAerosStormSystem::AAerosStormSystem()
 {
 	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.TickGroup = TG_PostUpdateWork;
 	bReplicates = true;
 	bAlwaysRelevant = true;
 	SetReplicatingMovement(false);
@@ -158,11 +159,10 @@ void AAerosStormSystem::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
 
-	// Extrapolate with storm motion between 1 Hz updates, then pull toward the authoritative spot
-	float TimeScale = 60.f;
-	if (const UAerosWeatherSubsystem* Sub = UAerosWeatherSubsystem::Get(this)) TimeScale = Sub->GetTimeScale();
-	SmoothedLocation += StormData.Velocity * 100.0 * DeltaSeconds * TimeScale;
-	SmoothedLocation = FMath::VInterpTo(SmoothedLocation, StormData.Location, DeltaSeconds, 0.5f);
+	const UAerosWeatherSubsystem* Weather = UAerosWeatherSubsystem::Get(this);
+	if (Weather && Weather->IsPaused()) return;
+	const auto* Shown = Weather ? Weather->DisplayedStorm(StormData.Id) : nullptr;
+	SmoothedLocation = Shown ? Shown->Location : FMath::Lerp(SmoothedLocation, StormData.Location, 1.0 - FMath::Exp(-5.0 * DeltaSeconds));
 	SetActorLocation(FVector(SmoothedLocation.X, SmoothedLocation.Y, CloudBaseHeight));
 	UpdateRainShaft(DeltaSeconds);
 

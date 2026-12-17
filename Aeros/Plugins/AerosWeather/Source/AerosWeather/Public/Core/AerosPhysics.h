@@ -18,6 +18,23 @@ namespace Aeros::Phys
 	constexpr float Kappa     = Rd / Cp;
 	constexpr float K0        = 273.15f;    // 0 C in K
 	constexpr float Sigma     = 5.670e-8f;  // Stefan-Boltzmann
+
+	// Exposed frozen fraction and residence in the warm layer affect melting.
+	FORCEINLINE float HailMeltMM(float FreezingM, float DiameterMM, float Temperature)
+	{
+		const float Heat = FMath::Clamp((Temperature + 5.f) / 25.f, 0.2f, 1.4f);
+		const float SizeFactor = FMath::Clamp(24.f / FMath::Max(1.f, DiameterMM), 0.55f, 1.6f);
+		return 0.003f * FMath::Max(FreezingM, 0.f) * Heat * SizeFactor;
+	}
+
+	// Smaller drops lose a larger fraction of their mass during the descent.
+	// The caller also caps actual evaporation at the air's moisture deficit.
+	FORCEINLINE float RainEvaporationFraction(float RH, float RH850, float BaseM, float Conv, float Rate)
+	{
+		const float Exposure = (1.f - RH) * FMath::Clamp(BaseM / 2000.f, 0.f, 1.5f) + 0.3f * (1.f - RH850) * Conv;
+		const float FineDrops = 1.f / (1.f + 0.25f * FMath::Max(Rate, 0.f));
+		return FMath::Clamp(Exposure * (0.82f + 0.63f * FineDrops), 0.f, 0.70f + 0.30f * FineDrops);
+	}
 	constexpr float Solar     = 1361.f;     // W/m2
 	constexpr float RhoAir    = 1.15f;      // kg/m3 boundary-layer air
 	constexpr float StdPressure = 1013.25f; // hPa

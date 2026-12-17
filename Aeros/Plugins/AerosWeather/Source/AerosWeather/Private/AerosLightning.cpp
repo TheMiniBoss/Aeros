@@ -17,7 +17,14 @@
 #include "Materials/MaterialInstanceDynamic.h"
 #include "Kismet/GameplayStatics.h"
 #include "Sound/SoundBase.h"
+#include "AerosWeatherAudio.h"
 #include "UObject/ConstructorHelpers.h"
+#include "Async/Async.h"
+
+struct FAerosThunderJob
+{
+	TFuture<std::vector<int16_t>> Samples;
+};
 
 // Unity build: helpers in a uniquely named namespace (see CLAUDE.md).
 namespace AerosLightningInternal
@@ -58,8 +65,13 @@ namespace AerosLightningInternal
 			for (int32 K = 0; K + 1 < Out.Num(); ++K)
 			{
 				Next.Add(Out[K]);
+				// Turn in the local leader frame, including steep and inverted forks.
+				const FVector Tangent = (Out[K + 1] - Out[K]).GetSafeNormal();
+				FVector U = FVector::CrossProduct(Tangent, Side2).GetSafeNormal();
+				if (U.IsNearlyZero()) U = Side;
+				const FVector V = FVector::CrossProduct(Tangent, U);
 				const FVector Mid = (Out[K] + Out[K + 1]) * 0.5
-					+ Side * (Rand.FRandRange(-1.f, 1.f) * Amp) + Side2 * (Rand.FRandRange(-1.f, 1.f) * Amp);
+					+ U * (Rand.FRandRange(-1.f, 1.f) * Amp) + V * (Rand.FRandRange(-1.f, 1.f) * Amp);
 				Next.Add(Mid);
 			}
 			Next.Add(Out.Last());
@@ -73,13 +85,14 @@ namespace AerosLightningInternal
 	{
 		const FVector D = B - A;
 		return FTransform(FRotationMatrix::MakeFromZ(D.GetSafeNormal()).Rotator(), (A + B) * 0.5,
-			FVector(WidthCm / 100.f, WidthCm / 100.f, FMath::Max(float(D.Size()), 1.f) / 100.f));
+			FVector(WidthCm / 100.f, WidthCm / 100.f, (FMath::Max(float(D.Size()), 1.f) + 0.32f * WidthCm) / 100.f));
 	}
 }
 
 AAerosLightningFlash::AAerosLightningFlash()
 {
 	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.TickGroup = TG_PostUpdateWork;
 	bReplicates = false;
 	Light = CreateDefaultSubobject<UPointLightComponent>(TEXT("Light"));
 	RootComponent = Light;
@@ -115,14 +128,17 @@ void AAerosLightningFlash::GrowBranch(const TArray<FVector>& Path, int32 Level, 
 	ArrivalAt[0] = StartArrival;
 	for (int32 K = 0; K + 1 < Path.Num(); ++K)
 	{
-		ArrivalAt[K + 1] = ArrivalAt[K] + float(FVector::Dist(Path[K], Path[K + 1])) / Speed;
+		const float SegmentTime = float(FVector::Dist(Path[K], Path[K + 1])) / Speed;
+		ArrivalAt[K + 1] = ArrivalAt[K] + SegmentTime * Rand.FRandRange(0.62f, 1.38f);
 		if (Segments.Num() >= MaxSegments) return;
 		FSegment S;
 		S.A = Path[K];
 		S.B = Path[K + 1];
-		S.Width = Width;
+		const float Progress = float(K + 1) / float(Path.Num() - 1);
+		const float Taper = Level == 0 ? 1.f : 1.f - 0.87f * Progress * Progress;
+		S.Width = Width * Taper * (Level == 0 ? 1.f : Rand.FRandRange(0.64f, 1.04f));
 		S.Arrival = ArrivalAt[K + 1];
-		S.Glow = Glow;
+		S.Glow = Glow * Taper;
 		S.Level = Level;
 		Segments.Add(S);
 	}
@@ -140,10 +156,12 @@ void AAerosLightningFlash::GrowBranch(const TArray<FVector>& Path, int32 Level, 
 		if (Frac > 0.85f || Rand.FRand() > Chance * (1.2f - Frac)) continue;
 
 		const FVector Dir = (Path[K + 1] - Path[K]).GetSafeNormal();
-		FVector Lateral = FVector(Rand.FRandRange(-1.f, 1.f), Rand.FRandRange(-1.f, 1.f), Gravity.IsNearlyZero() ? 0.f : Rand.FRandRange(-0.3f, 0.3f));
+		const float Vertical = Gravity.IsNearlyZero() ? 0.62f : 0.3f;
+		FVector Lateral = FVector(Rand.FRandRange(-1.f, 1.f), Rand.FRandRange(-1.f, 1.f), Rand.FRandRange(-Vertical, Vertical));
 		Lateral = (Lateral - Dir * FVector::DotProduct(Lateral, Dir)).GetSafeNormal();
-		const FVector ChildDir = (Dir * 0.55f + Lateral * 0.85f + Gravity * 0.45f).GetSafeNormal();
-		const float Length = (Remaining - Walked) * Rand.FRandRange(0.12f, 0.4f) * FMath::Pow(0.7f, float(Level));
+		const float Fork = Rand.FRandRange(0.45f, 1.15f);
+		const FVector ChildDir = (Dir * (1.25f - 0.6f * Fork) + Lateral * Fork + Gravity * 0.38f).GetSafeNormal();
+		const float Length = FMath::Min((Remaining - Walked) * Rand.FRandRange(0.1f, 0.33f), Remaining * 0.17f) * FMath::Pow(0.65f, float(Level));
 		if (Length < 3000.f) continue;
 
 		TArray<FVector> Child;
@@ -161,12 +179,33 @@ void AAerosLightningFlash::BuildChannel(const FVector& Start, const FVector& End
 	const float Roughness = Type == EAerosLightningType::PositiveCloudToGround ? 0.12f : (bIntra ? 0.2f : 0.17f);
 	TArray<FVector> Main;
 	FractalPath(Start, End, Roughness, 6, Rand, Main); // 64 segments
+	// Bias the intra-cloud leader toward condensate without moving either
+	// endpoint. Keep a fixed number of probes and the same random stream.
+	if (bIntra && ParentId >= 0)
+	{
+		const auto* Weather = UAerosWeatherSubsystem::Get(this);
+		if (const auto* Field = Weather ? Weather->GetCloudManager() : nullptr)
+		{
+			for (int32 I = 1; I + 1 < Main.Num(); ++I)
+			{
+				const FVector Chord = FMath::Lerp(Start, End, double(I) / (Main.Num() - 1));
+				const FVector Probe = FMath::Lerp(Main[I], Chord, 0.52);
+				const float Gain = Field->DisplayedDensity(Probe) - Field->DisplayedDensity(Main[I]);
+				Main[I] = FMath::Lerp(Main[I], Probe, double(FMath::SmoothStep(0.06f, 0.58f, Gain)));
+			}
+		}
+	}
+	for (int32 I = 0; I < Main.Num(); I += 4) AcousticPath.Add(Main[I]);
 
 	float Length = 0.f;
 	for (int32 K = 0; K + 1 < Main.Num(); ++K) Length += float(FVector::Dist(Main[K], Main[K + 1]));
 	const float Speed = Length / FMath::Max(LeaderDuration, 0.01f);
 	const FVector Gravity = bIntra ? FVector::ZeroVector : FVector(0, 0, -1);
 	GrowBranch(Main, 0, 1.f, 0.f, Speed, Gravity, Rand);
+	// The trunk is emitted first. Align its final segment with the first
+	// return stroke while retaining the fork delays and their causal order.
+	const float TimeScale = LeaderDuration / FMath::Max(Segments[Main.Num() - 2].Arrival, 0.0001f);
+	for (FSegment& S : Segments) S.Arrival *= TimeScale;
 
 	// Width: physical channel is thin, but it must stay ~2 px wide on screen or it shimmers away
 	const float Current = FMath::Sqrt(FMath::Max(Peak, 1.f) / 1.2e7f);
@@ -174,7 +213,7 @@ void AAerosLightningFlash::BuildChannel(const FVector& Start, const FVector& End
 	{
 		const float DistCm = float(FVector::Dist((S.A + S.B) * 0.5, ViewerLocation));
 		const float Physical = 120.f * Current * S.Width;
-		S.Width = FMath::Max(Physical, DistCm * 0.0016f * FMath::Sqrt(S.Width));
+		S.Width = FMath::Max(Physical, DistCm * 0.00113f * FMath::Sqrt(S.Width));
 	}
 	Segments.Sort([](const FSegment& A, const FSegment& B) { return A.Arrival < B.Arrival; });
 	NumShown = 0;
@@ -188,17 +227,17 @@ void AAerosLightningFlash::RevealSegments()
 {
 	using namespace AerosLightningInternal;
 	if (!bVisibleChannel || NumShown >= Segments.Num()) return;
-	// The leader grows segment by segment; when the return stroke fires the whole channel is lit
-	const float Limit = Age >= LeaderDuration ? 1e9f : Age;
+	// The main channel completes at the return stroke. Later branches retain their own delays.
+	const float Limit = Age;
 	TArray<FTransform> Add;
 	const int32 First = NumShown;
 	while (NumShown < Segments.Num() && Segments[NumShown].Arrival <= Limit)
 	{
 		const FSegment& S = Segments[NumShown++];
-		Add.Add(SegmentTransform(S.A, S.B, S.Width));
+		Add.Add(SegmentTransform(S.A - InitialEnd, S.B - InitialEnd, S.Width));
 	}
 	if (Add.Num() == 0) return;
-	Bolt->AddInstances(Add, false, true);
+	Bolt->AddInstances(Add, false, false);
 	for (int32 K = 0; K < Add.Num(); ++K)
 	{
 		Bolt->SetCustomDataValue(First + K, 0, Segments[First + K].Glow, false);
@@ -211,7 +250,13 @@ float AAerosLightningFlash::StrokeBrightness(float T) const
 	float B = 0.f;
 	for (int32 K = 0; K < StrokeTimes.Num(); ++K)
 	{
-		if (T >= StrokeTimes[K]) B += StrokeAmps[K] * FMath::Exp(-(T - StrokeTimes[K]) / 0.03f);
+		// Hold a crossed peak for one rendered frame, even when the frame
+		// took longer than the initial decay time.
+		if (T >= StrokeTimes[K])
+		{
+			const float Elapsed = StrokeTimes[K] > PreviousAge ? 0.f : T - StrokeTimes[K];
+			B += StrokeAmps[K] * FMath::Exp(-Elapsed / 0.034f);
+		}
 	}
 	if (ContinuingCurrent > 0.f && T >= LeaderDuration)
 	{
@@ -229,7 +274,9 @@ float AAerosLightningFlash::GetBrightness() const
 void AAerosLightningFlash::Fire(const FAerosLightningStrike& Strike, const FVector& ViewerLocation)
 {
 	using namespace AerosLightningInternal;
-	const FVector Ground = GroundBelow(GetWorld(), Strike.Location);
+	FVector Ground = GroundBelow(GetWorld(), Strike.Location);
+	if (const auto* Sub = UAerosWeatherSubsystem::Get(this))
+		Ground.Z = FMath::Max(Ground.Z, double(Sub->GetSimulationSettings().SeaLevelZ));
 	FRandomStream Rand(int32(uint32(Strike.Sequence) * 2654435761u));
 	const float Roll = Rand.FRand();
 	Type = !Strike.bCloudToGround ? EAerosLightningType::IntraCloud
@@ -249,6 +296,12 @@ void AAerosLightningFlash::Fire(const FAerosLightningStrike& Strike, const FVect
 	{
 		// From just above the cloud base, a few km of tortuous channel; 1-8 return strokes
 		Start = Ground + FVector(Rand.FRandRange(-150000.f, 150000.f), Rand.FRandRange(-150000.f, 150000.f), Rand.FRandRange(150000.f, 260000.f));
+		if (const UAerosWeatherSubsystem* Weather = UAerosWeatherSubsystem::Get(this))
+		{
+			const FAerosWeatherSample Local = Weather->GetWeatherAtLocation(Start);
+			if (Local.CloudCover > 0.2f && Local.CloudBase > 0.f)
+				Start.Z = Ground.Z + FMath::Clamp(Local.CloudBase + 260.f, 500.f, 4200.f) * 100.0;
+		}
 		LeaderDuration = Rand.FRandRange(0.03f, 0.06f);
 		const int32 Strokes = 1 + FMath::Min(7, int32(-FMath::Loge(FMath::Max(1.f - Rand.FRand(), 0.001f)) * 2.2f));
 		float T = LeaderDuration;
@@ -302,6 +355,53 @@ void AAerosLightningFlash::Fire(const FAerosLightningStrike& Strike, const FVect
 	}
 	}
 
+	// Resolve against the displayed parent only. Volcanic and standalone
+	// test flashes have no parent and retain their original channel.
+	ParentId = Strike.StormId;
+	const bool bInCloud = Type == EAerosLightningType::IntraCloud;
+	if (ParentId >= 0)
+	{
+		const auto* Weather = UAerosWeatherSubsystem::Get(this);
+		const auto* Parent = Weather ? Weather->DisplayedStorm(ParentId) : nullptr;
+		const auto* Clouds = Weather ? Weather->GetCloudManager() : nullptr;
+		const bool bPositive = Type == EAerosLightningType::PositiveCloudToGround;
+		const bool bCrawler = bInCloud && bChannel && Parent && Parent->Anvil > 0.55f && Rand.FRand() < 0.55f;
+		const float Fraction = bInCloud ? (bCrawler ? 0.77f : 0.41f) : (bPositive ? 0.82f : 0.045f);
+		FVector Source = Start;
+		const bool bFound = Parent && Clouds && Clouds->FindStormPoint(*Parent, Ground, Fraction,
+			bPositive ? Rand.FRandRange(6.f, 13.f) : 0.f, Source);
+		if (bFound)
+		{
+			Start = Source;
+			if (bInCloud && bChannel)
+			{
+				FVector Target = End;
+				bChannel = Clouds->FindStormPoint(*Parent, End, bCrawler ? 0.81f : 0.72f, bCrawler ? 11.f : 6.f, Target)
+					&& FVector::Dist(Start, Target) > 50000.;
+				if (bChannel) End = Target;
+			}
+			else if (!bInCloud && Start.Z <= Ground.Z + 5000.) bChannel = false;
+		}
+		else
+		{
+			// A grid swap, distant parent or a dying cell can leave no solid
+			// candidate. Keep thunder and diffuse illumination, never a floating bolt.
+			bChannel = false;
+			if (Parent)
+			{
+				Start = Parent->UpdraftLocation;
+				Start.Z = (Weather->GetWeatherAtLocation(Start).Elevation + Parent->LCL + 600.f) * 100.;
+			}
+		}
+		if (Parent) ParentOrigin = Parent->UpdraftLocation;
+	}
+	InitialStart = Start;
+	InitialEnd = End;
+	bHasChannel = bChannel;
+	Bolt->SetWorldTransform(FTransform(End));
+	if (FParse::Param(FCommandLine::Get(), TEXT("AerosTraceAnchors")))
+		UE_LOG(LogTemp, Display, TEXT("Aeros attach flash parent=%d type=%d channel=%d start=%.0f end=%.0f"), ParentId, int32(Type), int32(bChannel), Start.Z, End.Z);
+
 	EndTime = FMath::Max(StrokeTimes.Num() > 0 ? StrokeTimes.Last() + 0.25f : 0.3f, ContinuingCurrent > 0.f ? ContinuingUntil + 0.3f : 0.f);
 	// Light on the ground and objects (the clouds have their own local glow in the renderer). At 1e5 cd
 	// per kA the whole landscape out to 20 km turned brighter than the lit clouds at night, a flat grey
@@ -310,15 +410,20 @@ void AAerosLightningFlash::Fire(const FAerosLightningStrike& Strike, const FVect
 	BaseIntensity = 25.f + 1.2f * CurrentKA;
 	LightPos = bChannel ? (Start + End) * 0.5 : Start;
 	SetActorLocation(LightPos);
+	CloudLightPos = bChannel ? FMath::Lerp(Start, End, Type == EAerosLightningType::IntraCloud ? 0.5 : 0.1) : Start;
+	PreviousAge = 0.f;
+	AcousticPath.Reset();
+	ThunderJob.Reset();
 	Age = 0.f;
 	Segments.Reset();
 	bVisibleChannel = false;
 
 	const UAerosWeatherSettings* Settings = UAerosWeatherSettings::Get();
-	if (UNiagaraSystem* BoltSystem = Settings->LightningSystem.LoadSynchronous(); BoltSystem && Strike.bCloudToGround)
+	if (UNiagaraSystem* BoltSystem = Settings->LightningSystem.LoadSynchronous(); BoltSystem && Strike.bCloudToGround && bChannel)
 	{
 		if (UNiagaraComponent* NC = UNiagaraFunctionLibrary::SpawnSystemAtLocation(this, BoltSystem, Ground))
 		{
+			ChannelFX = NC;
 			NC->SetVariableVec3(TEXT("Start"), Start);
 			NC->SetVariableVec3(TEXT("End"), Ground);
 		}
@@ -339,33 +444,80 @@ void AAerosLightningFlash::Fire(const FAerosLightningStrike& Strike, const FVect
 	UE_LOG(LogAeros, Verbose, TEXT("Aeros lightning: type %d, %.1f kA, %.1f km from viewer, %d segments"), int32(Type), CurrentKA,
 		FVector::Dist2D(Ground, ViewerLocation) * 1e-5, Segments.Num());
 
-	// Thunder: speed of sound, real time (sound does not care about the weather time scale)
-	const float DistM = float(FVector::Dist(Ground, ViewerLocation)) * 0.01f;
-	ThunderDelay = DistM / 343.f;
-	ThunderVolume = FMath::Clamp(1.f - DistM / (Settings->LightningVisualRangeKm * 1000.f), 0.1f, 1.f);
-	bThunderPlayed = false;
-	SetLifeSpan(FMath::Max(EndTime + 0.2f, ThunderDelay + 0.5f));
+	// Freeze the emitted wavefront in world space, independently of storm movement.
+	if (AcousticPath.IsEmpty())
+	{
+		AcousticPath.Add(Start);
+		if (bChannel) AcousticPath.Add(End);
+	}
+	ThunderSeed = uint32(Strike.Sequence) * 2654435761u;
+	ThunderCurrent = CurrentKA;
+	bThunderPlayed = !GetWorld()->AllowAudioPlayback() ||
+		(!Settings->bProceduralWeatherAudio && Settings->ThunderSound.IsNull());
+	const float Limit = Aeros::Thunder::Travel(Settings->LightningVisualRangeKm * 1000.f + 15000.f);
+	SetLifeSpan(bThunderPlayed ? EndTime + 0.25f : Limit + 1.f);
 }
 
 void AAerosLightningFlash::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	PreviousAge = Age;
 	Age += DeltaSeconds;
+	// One transform for the entire branched discharge. The origin is at the
+	// ground hit, so return strokes cannot slide across the terrain.
+	if (ParentId >= 0 && Age <= EndTime && bHasChannel)
+	{
+		const auto* Weather = UAerosWeatherSubsystem::Get(this);
+		const auto* Parent = Weather ? Weather->DisplayedStorm(ParentId) : nullptr;
+		const auto* Clouds = Weather ? Weather->GetCloudManager() : nullptr;
+		const bool bInCloud = Type == EAerosLightningType::IntraCloud;
+		const FVector Shift = Parent ? Parent->UpdraftLocation - ParentOrigin : FVector::ZeroVector;
+		const FVector Start = InitialStart + Shift;
+		const FVector End = bInCloud ? InitialEnd + Shift : InitialEnd;
+		if (!Parent || !Parent->IsActive() || !Clouds || Clouds->DisplayedDensity(Start) < 0.38f ||
+			(bInCloud && Clouds->DisplayedDensity(End) < 0.38f))
+		{
+			bHasChannel = bVisibleChannel = false;
+			Bolt->SetVisibility(false);
+			if (ChannelFX.IsValid()) ChannelFX->DeactivateImmediate();
+		}
+		else
+		{
+			const FVector From = InitialStart - InitialEnd, To = Start - End;
+			const FQuat Rotation = FQuat::FindBetweenNormals(From.GetSafeNormal(), To.GetSafeNormal());
+			Bolt->SetWorldTransform(FTransform(Rotation, End, FVector(To.Size() / FMath::Max(From.Size(), 1.0))));
+			SetActorLocation((Start + End) * 0.5);
+			CloudLightPos = FMath::Lerp(Start, End, bInCloud ? 0.5 : 0.1);
+			if (ChannelFX.IsValid()) ChannelFX->SetVariableVec3(TEXT("Start"), Start);
+		}
+	}
+
 	const float B = GetBrightness();
 	Light->SetIntensity(Peak * FMath::Min(B, 1.6f));
 
 	if (bVisibleChannel)
 	{
 		RevealSegments();
-		// Later strokes only follow the main channel: the branches fade after the first one
-		if (!bBranchesDimmed && StrokeTimes.Num() > 0 && Age > StrokeTimes[0] + 0.05f)
+		// Each fork brightens when the front arrives, then loses current.
+		// Stop touching the instance buffer once the last fork has faded.
+		if (!bBranchesDimmed && NumShown > 0)
 		{
-			bBranchesDimmed = true;
+			bool bDirty = false;
+			const float FirstPulse = StrokeTimes.Num() ? StrokeTimes[0] : LeaderDuration;
 			for (int32 K = 0; K < NumShown; ++K)
 			{
-				if (Segments[K].Level > 0) Bolt->SetCustomDataValue(K, 0, Segments[K].Glow * 0.15f, false);
+				const FSegment& S = Segments[K];
+				if (!S.Level) continue;
+				const float FadeAt = FMath::Max(FirstPulse, S.Arrival);
+				const float Duration = 0.115f / S.Level;
+				if (PreviousAge > FadeAt + Duration) continue;
+				const float Rise = 0.28f + 0.72f * FMath::SmoothStep(0.f, 0.014f, Age - S.Arrival);
+				const float Fade = 1.f - 0.93f * FMath::SmoothStep(0.f, Duration, Age - FadeAt);
+				Bolt->SetCustomDataValue(K, 0, S.Glow * Rise * Fade, false);
+				bDirty = true;
 			}
-			Bolt->MarkRenderStateDirty();
+			bBranchesDimmed = NumShown == Segments.Num() && Age > FMath::Max(FirstPulse, Segments.Last().Arrival) + 0.115f;
+			if (bDirty) Bolt->MarkRenderStateDirty();
 		}
 		// Translucent meshes draw over the clouds (no depth test against them): seen from above the
 		// storm, the channel showed through the anvil. Fade it when the viewer is more than 1 km above
@@ -394,17 +546,126 @@ void AAerosLightningFlash::Tick(float DeltaSeconds)
 			if (UAerosCloudManager* Clouds = Sub->GetCloudManager())
 			{
 				const float DistKm = float(FVector::Dist2D(GetActorLocation(), Sub->GetViewerLocation())) * 1e-5f;
-				Clouds->ReportLightningFlash(FlashWeight * FMath::Min(B, 1.f) * FMath::Clamp(1.f - DistKm / 30.f, 0.f, 1.f), GetActorLocation());
+				const float Energy = FlashWeight * FMath::Min(B, 1.f) * FMath::Clamp(1.f - DistKm / 30.f, 0.f, 1.f);
+				if (bHasChannel && bVisibleChannel && NumShown > 0 && Energy > 0.f)
+				{
+					// Follow the lit geometry in the same moving frame as the mesh.
+					// Three bounded emitters share the flash's original energy.
+					const FTransform Frame = Bolt->GetComponentTransform();
+					const FSegment& Tip = Segments[NumShown - 1];
+					const FVector Front = Frame.TransformPosition(Tip.B - InitialEnd);
+					FVector Sum = FVector::ZeroVector;
+					float Mass = 0.f;
+					for (int32 J = NumShown - 1; J >= 0 && J >= NumShown - 64; --J)
+					{
+						const FSegment& S = Segments[J];
+						if (Age - S.Arrival > 0.12f) break;
+						if (!S.Level) continue;
+						const float W = S.Glow * (1.f - FMath::SmoothStep(0.f, 0.12f, Age - S.Arrival));
+						Sum += (S.B - InitialEnd) * W;
+						Mass += W;
+					}
+					const float Fork = 0.22f * FMath::Min(Mass, 1.f);
+					const float Head = (Type == EAerosLightningType::IntraCloud ? 0.42f : 0.16f)
+						* (1.f - FMath::SmoothStep(0.f, 0.085f, Age - Tip.Arrival));
+					Clouds->ReportLightningFlash(Energy * (1.f - Fork - Head), CloudLightPos);
+					if (Head > 0.f) Clouds->ReportLightningFlash(Head * Energy, Front);
+					if (Fork > 0.f) Clouds->ReportLightningFlash(Fork * Energy, Frame.TransformPosition(Sum / Mass));
+				}
+				else if (bHasChannel && Type == EAerosLightningType::IntraCloud && FVector::DistSquared(InitialEnd, InitialStart) > 1.e10)
+				{
+					// The entire intra-cloud channel translates with its parent. Keep total energy constant.
+					const FVector Offset = (InitialEnd - InitialStart) * 0.38;
+					const float Propagation = FMath::Clamp(Age / FMath::Max(LeaderDuration, 0.075f), 0.f, 1.f);
+					Clouds->ReportLightningFlash(0.46f * Energy, CloudLightPos);
+					Clouds->ReportLightningFlash((0.42f - 0.27f * Propagation) * Energy, CloudLightPos - Offset);
+					Clouds->ReportLightningFlash((0.12f + 0.27f * Propagation) * Energy, CloudLightPos + Offset);
+				}
+				else
+				{
+					Clouds->ReportLightningFlash(Energy, CloudLightPos);
+				}
 			}
 		}
 	}
 
-	if (!bThunderPlayed && Age >= ThunderDelay)
+	if (!bThunderPlayed)
 	{
-		bThunderPlayed = true;
-		if (USoundBase* Snd = UAerosWeatherSettings::Get()->ThunderSound.LoadSynchronous())
+		const auto* Sub = UAerosWeatherSubsystem::Get(this);
+		if (!Sub) return;
+		const auto* Settings = UAerosWeatherSettings::Get();
+		const float FirstStroke = StrokeTimes.IsEmpty() ? 0.f : StrokeTimes[0];
+		if (!ThunderJob)
 		{
-			UGameplayStatics::PlaySoundAtLocation(this, Snd, GetActorLocation(), ThunderVolume);
+			const FVector Listener = Sub->GetViewerLocation();
+			ThunderSource = AcousticPath[0];
+			double Best = FVector::DistSquared(Listener, ThunderSource);
+			for (int32 I = 1; I < AcousticPath.Num(); ++I)
+			{
+				const FVector P = FMath::ClosestPointOnSegment(Listener, AcousticPath[I - 1], AcousticPath[I]);
+				const double D = FVector::DistSquared(Listener, P);
+				if (D < Best) { Best = D; ThunderSource = P; }
+			}
+			const float Metres = float(FMath::Sqrt(Best) * 0.01);
+			ThunderDelay = FirstStroke + Aeros::Thunder::Travel(Metres);
+			if (Age + 0.12f < ThunderDelay) return;
+			ThunderVolume = FMath::Clamp(FMath::Sqrt(FMath::Max(ThunderCurrent, 1.f) / 30.f)
+				/ (1.f + Metres / 3200.f), 0.f, 1.15f);
+			if (!Settings->ThunderSound.IsNull() && Age < ThunderDelay) return;
+			if (USoundBase* Snd = Settings->ThunderSound.LoadSynchronous())
+			{
+				UGameplayStatics::PlaySoundAtLocation(this, Snd, ThunderSource, ThunderVolume);
+				bThunderPlayed = true;
+			}
+			else if (Settings->bProceduralWeatherAudio)
+			{
+				Aeros::Thunder::FChannel Data;
+				Data.Seed = ThunderSeed;
+				Data.InCloud = Type == EAerosLightningType::IntraCloud;
+				// One visibility query per arrival, clear of the impact surface itself.
+				const FVector Ray = ThunderSource - Listener;
+				if (Metres > 60.f)
+				{
+					FHitResult Hit;
+					const FCollisionQueryParams Params(SCENE_QUERY_STAT(AerosThunderOcclusion), false, this);
+					Data.Occluded = GetWorld()->LineTraceSingleByObjectType(Hit, Listener,
+						ThunderSource - Ray.GetSafeNormal() * 1500.0, FCollisionObjectQueryParams(ECC_WorldStatic), Params);
+					if (Data.Occluded) ThunderVolume *= 0.56f;
+					// Image source for the early ground return near the receiver.
+					if (GetWorld()->LineTraceSingleByObjectType(Hit, Listener, Listener - FVector(0,0,50000),
+						FCollisionObjectQueryParams(ECC_WorldStatic), Params))
+					{
+						const FVector Mirror = Listener - 2.0 * Hit.ImpactNormal * FVector::DotProduct(Listener - Hit.ImpactPoint, Hit.ImpactNormal);
+						const float Extra = float(FVector::Dist(Mirror, ThunderSource) * 0.01) - Metres;
+						Data.Reflection = FMath::Clamp(Aeros::Thunder::Travel(Extra), 0.f, 1.5f);
+					}
+				}
+				Data.Metres.push_back(Metres);
+				for (const FVector& P : AcousticPath) Data.Metres.push_back(float(FVector::Dist(P, Listener) * 0.01));
+				for (int32 I = 0; I < StrokeTimes.Num(); ++I)
+				{
+					Data.Strokes.push_back(StrokeTimes[I] - FirstStroke);
+					Data.Amplitudes.push_back(StrokeAmps[I]);
+				}
+				ThunderJob = MakeShared<FAerosThunderJob>();
+				ThunderJob->Samples = Async(EAsyncExecution::ThreadPool, [Data = MoveTemp(Data)]()
+				{
+					return Aeros::Thunder::Render(Data);
+				});
+			}
+			else bThunderPlayed = true;
+		}
+		if (ThunderJob && Age >= ThunderDelay && ThunderJob->Samples.IsReady())
+		{
+			Aeros::WeatherAudio::PlayThunder(this, ThunderSource, ThunderVolume, ThunderJob->Samples.Get());
+			ThunderJob.Reset();
+			bThunderPlayed = true;
+		}
+		if (bThunderPlayed)
+		{
+			SetLifeSpan(FMath::Max(0.25f, EndTime + 0.25f - Age));
+			UE_LOG(LogAeros, Verbose, TEXT("Thunder arrival %.3fs expected %.3fs"), Age, ThunderDelay);
+
 		}
 	}
 }

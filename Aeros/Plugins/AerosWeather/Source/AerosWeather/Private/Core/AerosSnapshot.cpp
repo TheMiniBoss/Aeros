@@ -80,6 +80,10 @@ FAerosWeatherSample FAerosSnapshot::Sample(const FVector& World) const
 		S.LowCloudCover = L.Low.Cover; S.MidCloudCover = L.Mid.Cover; S.HighCloudCover = L.High.Cover;
 		S.MidCloudBase = L.Mid.Base; S.HighCloudBase = L.High.Base;
 		S.CumulusSpecies = Aeros::CloudTypes::CumulusSpecies(L.Low.Top - L.Low.Base);
+		const Aeros::CloudTypes::FSpeciesWeights W{ AEROS_BL(Lens), AEROS_BL(Turrets), AEROS_BL(Tufts), AEROS_BL(Hooks) };
+		S.LowSpecies = Aeros::CloudTypes::Species(S.LowCloud, L.Low.Top - L.Low.Base, L.Low.Cover, W);
+		S.MidSpecies = Aeros::CloudTypes::Species(S.MidCloud, L.Mid.Top - L.Mid.Base, L.Mid.Cover, W);
+		S.HighSpecies = Aeros::CloudTypes::Species(S.HighCloud, L.High.Top - L.High.Base, L.High.Cover, W);
 		S.CloudCover = 1.f - (1.f - L.Low.Cover) * (1.f - L.Mid.Cover) * (1.f - L.High.Cover);
 	}
 	S.CloudBase = AEROS_BL(CloudBase);

@@ -4,6 +4,8 @@
 #include "Core/AerosFunnel.h"
 #include "AerosCloudRender.h"
 #include "AerosWeatherSubsystem.h"
+#include "AerosWeatherController.h"
+#include "EngineUtils.h"
 #include "AerosWeatherSettings.h"
 #include "AerosStormManager.h"
 #include "AerosStormSystem.h"
@@ -33,6 +35,8 @@
 AAerosTornado::AAerosTornado()
 {
 	PrimaryActorTick.bCanEverTick = true;
+	// Read this frame's weather after the tickable world subsystem has advanced.
+	PrimaryActorTick.TickGroup = TG_PostUpdateWork;
 	bReplicates = true;
 	bAlwaysRelevant = true;
 	SetReplicatingMovement(true);
@@ -99,6 +103,7 @@ void AAerosTornado::GetLifetimeReplicatedProps(TArray<FLifetimeProperty>& OutLif
 	DOREPLIFETIME(AAerosTornado, Age);
 	DOREPLIFETIME(AAerosTornado, TrackVelocity);
 	DOREPLIFETIME(AAerosTornado, Seed);
+	DOREPLIFETIME(AAerosTornado, bSatellite);
 }
 
 void AAerosTornado::ServerInitialize(int32 InStormId, float InMaxWind, float InCoreRadiusM, float InLifetime, const FVector& InVelocity, int32 InSeed)
@@ -117,6 +122,13 @@ void AAerosTornado::ServerInitialize(int32 InStormId, float InMaxWind, float InC
 void AAerosTornado::BeginPlay()
 {
 	Super::BeginPlay();
+	for (TActorIterator<AAerosWeatherController> It(GetWorld()); It; ++It)
+		It->AddTickPrerequisiteActor(this);
+	// Both render paths must follow the same seeded shape and explicit override.
+	int32 ForcedShape = ShapeOverride;
+	FParse::Value(FCommandLine::Get(), TEXT("AerosTornadoShape="), ForcedShape);
+	Shape = ForcedShape >= 0 && ForcedShape <= int32(EAerosTornadoShape::Multivortex) ? static_cast<EAerosTornadoShape>(ForcedShape) : PickShape(PeakEFRating, Seed);
+	NumSubVortices = Shape == EAerosTornadoShape::Multivortex ? 3 + int32(uint32(Seed) % 3u) : 0;
 	const UAerosWeatherSettings* Settings = UAerosWeatherSettings::Get();
 
 	if (UNiagaraSystem* Sys = Settings->TornadoSystem.LoadSynchronous())
@@ -147,10 +159,6 @@ void AAerosTornado::BeginPlay()
 		if (DustCloudMID) DustCloudMID->SetVectorParameterValue(TEXT("Color"), FLinearColor(0.3f, 0.24f, 0.17f));
 
 		// Deformable funnel (replaces the rigid cone when its material exists)
-		int32 ForcedShape = ShapeOverride;
-		FParse::Value(FCommandLine::Get(), TEXT("AerosTornadoShape="), ForcedShape);
-		Shape = ForcedShape >= 0 && ForcedShape <= int32(EAerosTornadoShape::Multivortex) ? static_cast<EAerosTornadoShape>(ForcedShape) : PickShape(PeakEFRating, Seed);
-		NumSubVortices = Shape == EAerosTornadoShape::Multivortex ? 3 + int32(uint32(Seed) % 3u) : 0;
 		if (UMaterialInterface* TubeMat = Aeros::LoadOptional(TSoftObjectPtr<UMaterialInterface>(FSoftObjectPath(TEXT("/AerosWeather/Materials/M_AerosTornadoFunnel.M_AerosTornadoFunnel")))))
 		{
 			TubeMID = UMaterialInstanceDynamic::Create(TubeMat, this);
@@ -259,9 +267,19 @@ void AAerosTornado::UpdateGround()
 	SetActorLocation(FVector(L.X, L.Y, GroundZ));
 }
 
+FVector AAerosTornado::OrbitOffset() const
+{
+	if (!bSatellite) return FVector::ZeroVector;
+	const double Angle = (Seed % 628) * 0.01 + SpinSign * Age * 0.021;
+	const double Radius = 95000.0 + 17000.0 * FMath::Sin(0.043 * Age);
+	return FVector(FMath::Cos(Angle), FMath::Sin(Angle), 0.0) * Radius;
+}
+
 void AAerosTornado::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
+	if (const UAerosWeatherSubsystem* Weather = UAerosWeatherSubsystem::Get(this); Weather && Weather->IsPaused())
+		return;
 	VisualTime += DeltaSeconds;
 
 	if (HasAuthority())
@@ -272,69 +290,81 @@ void AAerosTornado::Tick(float DeltaSeconds)
 		const float TimeFactor = Sub ? FMath::Max(1.f, Sub->GetTimeScale() / 60.f) : 1.f;
 		Age += DeltaSeconds * TimeFactor * (bHasAnchor || ParentStormId < 0 ? 1.f : 3.f);   // an orphan dies quicker
 
-		// A tornado cannot outlive its parent storm (or drift away from it)
-		ParentCheckTimer += DeltaSeconds;
-		if (Sub && ParentStormId >= 0 && ParentCheckTimer > 0.1f)   // 10 times a second: tied to the displayed storm
-		{
-			ParentCheckTimer = 0.f;
-			bool bParentNear = false;
-			{
-				// Storms as displayed (interpolated between states). A storm re-tracked under another id
-				// (cells merging) is adopted if its updraft is within 15 km: the tornado used to lose its
-				// parent and wander off on its own under clear sky.
-				const TArray<FAerosStormData> Storms = Sub->GetStorms();
-				const FAerosStormData* Parent = nullptr;
-				double Nearest = 1500000.0;
-				for (const FAerosStormData& S : Storms)
-				{
-					if (S.Id == ParentStormId) { Parent = &S; break; }
-					const double D = FVector::Dist2D(S.UpdraftLocation, GetActorLocation());
-					if (D < Nearest) { Nearest = D; Parent = &S; }
-				}
-				if (Parent)
-				{
-					const FAerosStormData& S = *Parent;
-					ParentStormId = S.Id;
-					// A dead storm (its anvil alone) holds no tornado: it ropes out
-					bParentNear = S.IsActive() && FVector::Dist2D(S.UpdraftLocation, GetActorLocation()) < 2000000.0;
-					// Same place as at birth (UAerosStormManager::SpawnTornado), moving with the storm
-					Anchor = AnchorFor(S, TrackVelocity, Sub->GetSimulationSettings().LatitudeDeg < 0.f ? -1.f : 1.f);
-					AnchorVelocity = FVector(S.Velocity.X, S.Velocity.Y, 0.0) * 100.0 * (Sub->IsPaused() ? 0.f : Sub->GetTimeScale());
-					if (S.Velocity.Size2D() > 1.0) TrackVelocity = S.Velocity;
-					bHasAnchor = true;
-				}
-			}
-			if (!bParentNear && bHasAnchor && Lifetime > 0.f)
-			{
-				// Lost its storm: weakens from where it is (jumping to 80 % of the life made a rising EF0 an EF2)
-				Age = Lifetime * Aeros::Funnel::DecayAgeForWind(MaxWind, GetCurrentWind(), Age / Lifetime);
-			}
-			if (!bParentNear) bHasAnchor = false;
-		}
 		const FVector Here = GetActorLocation();
-		const FVector Dir = TrackVelocity.Size2D() > 0.1 ? TrackVelocity.GetSafeNormal2D() : FVector(1, 0, 0);
-		const FVector Perp(-Dir.Y, Dir.X, 0.0);
-		if (bHasAnchor)
+		const FAerosStormData* Parent = Sub && ParentStormId >= 0 ? Sub->DisplayedStorm(ParentStormId) : nullptr;
+		if (Parent && (!Parent->IsActive() || FVector::Dist2D(Parent->UpdraftLocation, Here) > 2000000.0)) Parent = nullptr;
+		if (!Parent && Sub && ParentStormId >= 0 && bHasAnchor)
 		{
-			// Under the mesocyclone, wandering up to ~0.5 km around it (looping paths are common). It moves
-			// with the storm and the pull only takes up the gap: pulled alone (time constant 4 s) it trailed
-			// v x 4 s behind, 3.6 km at x60, out of the cloud.
-			Anchor += AnchorVelocity * DeltaSeconds;
-			const FVector Wander = Perp * (50000.0 * FMath::Sin(Age * 0.05f + Seed)) + Dir * (30000.0 * FMath::Sin(Age * 0.031f + Seed * 1.7f));
-			const FVector Target(Anchor.X + Wander.X, Anchor.Y + Wander.Y, Here.Z);
-			const FVector Carried = Here + AnchorVelocity * DeltaSeconds;
-			SetActorLocation(Carried + (Target - Carried) * (1.0 - FMath::Exp(-DeltaSeconds / 2.0)));
+			// A merger can change the id. Only adopt an overlapping updraft.
+			double Best = 250000.0;
+			for (const FAerosStormData& Candidate : Sub->DisplayedStorms())
+			{
+				const double Distance = FVector::Dist2D(Candidate.UpdraftLocation, Here);
+				if (Candidate.IsActive() && Distance < Best) { Best = Distance; Parent = &Candidate; }
+			}
+		}
+		if (Parent)
+		{
+			const bool bSame = bHasAnchor && ParentStormId == Parent->Id;
+			ParentStormId = Parent->Id;
+			const FVector NewAnchor = AnchorFor(*Parent, TrackVelocity, Sub->GetSimulationSettings().LatitudeDeg < 0.f ? -1.f : 1.f) + OrbitOffset();
+			if (Parent->Velocity.Size2D() > 1.0) TrackVelocity = Parent->Velocity;
+			const FVector Dir = TrackVelocity.GetSafeNormal2D();
+			const FVector Perp(-Dir.Y, Dir.X, 0.0);
+			const double Phase = double(uint32(Seed) % 6283u) * 0.001;
+			const double DriftIn = FMath::SmoothStep(0.0, 18.0, double(VisualTime));
+			const FVector Wander = DriftIn * (Perp * (26000.0 * FMath::Sin(Age * 0.05 + Phase))
+				+ Dir * (14000.0 * FMath::Sin(Age * 0.031 + Phase * 1.7)));
+			// Carry the foot by actual displayed displacement, never by nominal
+			// time scale. Smooth changes in tracking velocity and close residual
+			// errors gradually, including after a re-identification.
+			const double Dt = FMath::Max(double(DeltaSeconds), 1.e-5);
+			// A newborn funnel already travels with its cloud. Starting at rest
+			// would stretch it by over a kilometre during accelerated playback.
+			const FVector Drift = bSame ? (Parent->UpdraftLocation - Anchor) / Dt : Sub->DisplayedStormVelocity(Parent->Id);
+			if (!bHasAnchor && VisualTime <= DeltaSeconds) AnchorVelocity = Drift;
+			FVector Correction = NewAnchor + Wander - Here;
+			Correction.Z = 0.0;
+			// Only close the error left after transport. Allow more recovery in
+			// accelerated playback, where one turn can cover a kilometre.
+			const FVector Residual = Correction - Drift * Dt;
+			const double FastClock = FMath::SmoothStep(5.0, 60.0, double(Sub->GetTimeScale()));
+			const double Recovery = 2500.0 + 32500.0 * FastClock;
+			const FVector Desired = Drift + (Residual * (1.25 + 1.25 * FastClock)).GetClampedToMaxSize(Recovery);
+			// A spurious parent displacement must not raise its own acceleration limit.
+			// Base the budget on the previous filtered speed. Allow sustained turns
+			// to catch up progressively if the foot is actually falling behind.
+			const double Speed = AnchorVelocity.Size2D();
+			const double Fast = FMath::SmoothStep(3000.0, 40000.0, Speed);
+			const double Lag = FMath::SmoothStep(8000.0, 30000.0, Residual.Size2D());
+			const double Ease = 1.0 - FMath::Exp(-Dt * (10.0 - Fast * (5.0 - 4.0 * Lag)));
+			const double NormalLimit = 2400.0 + 0.17 * Speed + 6000.0 * Lag;
+			const double RapidLimit = 50000.0 + 0.48 * Speed + 135000.0 * Lag;
+			const double AccelLimit = FMath::Lerp(NormalLimit, RapidLimit, FastClock);
+			const FVector DeltaV = ((Desired - AnchorVelocity) * Ease).GetClampedToMaxSize(AccelLimit * FMath::Min(Dt, 0.05));
+			AnchorVelocity += DeltaV;
+			AnchorVelocity.Z = 0.0;
+			Anchor = Parent->UpdraftLocation;
+			bHasAnchor = true;
 		}
 		else
 		{
-			// Track: storm motion + slow meander
-			const float Meander = FMath::Sin(Age * 0.05f + Seed) * 0.35f;
-			const FVector Vel = TrackVelocity + Perp * TrackVelocity.Size2D() * Meander;
-			SetActorLocation(Here + Vel * 100.0 * DeltaSeconds);
+			if (bHasAnchor && Lifetime > 0.f)
+				Age = Lifetime * Aeros::Funnel::DecayAgeForWind(MaxWind, GetCurrentWind(), Age / Lifetime);
+			bHasAnchor = false;
+			const FVector Free = TrackVelocity.GetSafeNormal2D() * TrackVelocity.Size2D() * 100.0;
+			AnchorVelocity = FMath::Lerp(AnchorVelocity, Free, 1.0 - FMath::Exp(-4.0 * DeltaSeconds));
 		}
+		SetActorLocation(Here + AnchorVelocity * DeltaSeconds);
 
 		GroundTimer += DeltaSeconds;
-		if (GroundTimer > 0.5f) { GroundTimer = 0.f; UpdateGround(); }
+		// At accelerated time the anchor can travel hundreds of metres per tick.
+		const bool bClose = Sub && FVector::DistSquared2D(Here, Sub->GetViewerLocation()) < 1000000.0 * 1000000.0;
+		if (bClose || GroundTimer >= 0.1f || FVector::DistSquared2D(Here, GetActorLocation()) > 2500.0 * 2500.0)
+		{
+			GroundTimer = 0.f;
+			UpdateGround();
+		}
 
 		ApplyPhysicalEffects(DeltaSeconds);
 
@@ -380,6 +410,15 @@ void AAerosTornado::Tick(float DeltaSeconds)
 	if (const UAerosWeatherSubsystem* SpinSub = UAerosWeatherSubsystem::Get(this))
 	{
 		SpinSign = SpinSub->GetSimulationSettings().LatitudeDeg < 0.f ? -1.f : 1.f;
+		SurfaceTimer -= DeltaSeconds;
+		if (SurfaceTimer <= 0.f)
+		{
+			SurfaceTimer = 0.2f;
+			const auto Air = SpinSub->GetWeatherAtLocation(GetActorLocation());
+			WetGround = FMath::Lerp(WetGround, FMath::Max(Air.Wetness, Air.SoilMoisture * 0.55f), 0.32f);
+			Moisture = FMath::Lerp(Moisture, Air.RelativeHumidity, 0.28f);
+			bSpray = Air.bOcean || Air.FloodDepth > 0.25f;
+		}
 	}
 	{
 		const float Age01 = Lifetime > 0.f ? FMath::Clamp(Age / Lifetime, 0.f, 1.f) : 1.f;
@@ -406,7 +445,9 @@ FAerosCloudTornado AAerosTornado::MakeRenderDescriptor(float CloudBaseM, float K
 	const FVector Perp(-Motion.Y, Motion.X, 0.0);
 	const float Phase = float(uint32(Seed) % 1000u) * 0.01f;
 	const FVector Top = Motion * H * (0.1f + 0.55f * Decay) + Perp * H * 0.06f * FMath::Sin(VisualTime * 0.07f + Phase);
-	const float Bend = Rc * 0.35f + H * (0.025f + 0.16f * Decay);
+	const bool bThin = Shape == EAerosTornadoShape::Rope || Shape == EAerosTornadoShape::Needle;
+	const bool bWide = Shape == EAerosTornadoShape::Wedge || Shape == EAerosTornadoShape::Multivortex;
+	const float Bend = Rc * (bWide ? 0.12f : 0.31f) + H * ((bThin ? 0.085f : 0.02f) + 0.16f * Decay);
 	const FVector P1 = Perp * Bend * FMath::Sin(Phase + VisualTime * 0.35f);
 	const FVector P2 = Top + Motion * Bend * 0.6f * FMath::Sin(Phase * 1.7f + VisualTime * 0.27f);
 
@@ -431,11 +472,21 @@ FAerosCloudTornado AAerosTornado::MakeRenderDescriptor(float CloudBaseM, float K
 	D.K = Aeros::Funnel::FunnelK(MaxWind, Age01, H, K);
 	D.RopeOut = Decay;
 	D.SpinPhase = RenderSpin;
-	// Violent tornadoes split into orbiting sub-vortices (2 seeds in 3)
-	D.NumSubVortices = (EFRating >= 4 && uint32(Seed) % 3u != 0u) ? 3 + int32(uint32(Seed) % 3u) : 0;
+	// Profile samples in core radii. The shader interpolates on either side of the waist.
+	const float Scale = bWide ? 2.45f : (Shape == EAerosTornadoShape::Stovepipe ? 1.48f : 1.75f);
+	D.Profile = FVector3f(ShapeProfile(Shape, 0.f), ShapeProfile(Shape, 0.45f), ShapeProfile(Shape, 1.f)) * Scale;
+	// A developing funnel widens from a narrow cone, then thins during occlusion.
+	const float Open = FMath::SmoothStep(0.02f, 0.27f, Age01);
+	D.Profile.X *= FMath::Lerp(0.34f, 1.f, Open);
+	D.Profile.Y *= FMath::Lerp(0.66f, 1.f, Open);
+	D.NumSubVortices = NumSubVortices;
 	D.SubPhase = RenderSubPhase;
 	// Dust whirl colour: sea spray over water, earth on land
-	D.DustTint = bOverWater ? FVector3f(0.85f, 0.88f, 0.92f) : FVector3f(0.45f, 0.38f, 0.3f);
+	D.DustTint = (bOverWater || bSpray) ? FVector3f(0.85f, 0.88f, 0.92f)
+		: FVector3f(0.48f, 0.39f, 0.29f) * (1.f - 0.46f * WetGround);
+	const float Dry = FMath::Clamp((0.88f - Moisture) * 1.8f, 0.f, 1.f);
+	D.Profile.X *= 1.f - Dry * (0.25f + 0.16f * FMath::Sin(RenderSubPhase + RenderSpin));
+	D.Profile.Y *= 1.f - Dry * (0.11f + 0.08f * FMath::Sin(RenderSubPhase));
 	return D;
 }
 
@@ -485,7 +536,8 @@ void AAerosTornado::ApplyPhysicalEffects(float DeltaSeconds)
 			const float Mass = FMath::Max(Prim->GetMass(), 1.f);
 			FVector Accel = 0.5 * 1.2 * 1.0 * Area * Rel.Size() * Rel / Mass * ForceScale;
 			if (Accel.Size() > MaxAcceleration) Accel = Accel.GetSafeNormal() * MaxAcceleration;
-			Prim->AddForce(Accel * 100.0, NAME_None, true);
+			// Integrate drag over the actual overlap interval, independent of render FPS.
+			Prim->AddImpulse(Accel * (100.0 * FMath::Min(Step, 0.08f)), NAME_None, true);
 		}
 		else if (ACharacter* Char = Cast<ACharacter>(Actor))
 		{
@@ -556,13 +608,25 @@ void AAerosTornado::UpdateFallbackVisuals(float DeltaSeconds)
 	for (int32 K = 0; K < Debris.Num(); ++K)
 	{
 		FDebris& D = Debris[K];
+		const float Dt = FMath::Min(DeltaSeconds, 0.08f);
+		const float Pulse = FMath::Sin(VisualTime * 1.3f + D.Phase * 3.f);
+		const float Capture = 1.f / (1.f + D.RadiusFrac * D.RadiusFrac);
+		const float Lift = Strength * MaxWind * Capture * (0.72f + 0.25f * Pulse);
+		const float Weight = 4.f + 12.f * (1.1f - D.Speed) + 2.f * D.Scale;
+		D.Rise += (Lift - Weight - 0.11f * D.Height - D.Rise) * (2.f * Dt);
+		D.Height = FMath::Max(0.f, D.Height + D.Rise * Dt);
+		const float Flow = MaxWind * Strength * (-0.21f + 0.48f * Capture + 0.08f * Pulse) + D.Height * 0.04f;
+		D.Radial += (Flow - D.Radial) * (2.5f * Dt);
+		D.RadiusFrac = FMath::Clamp(D.RadiusFrac + D.Radial * Dt / Rc, 0.48f, 3.2f);
 		const float R = Rc * D.RadiusFrac * (0.6f + 0.4f * Strength);
 		const float Vt = MaxWind * Strength * (D.RadiusFrac < 1.f ? D.RadiusFrac : 1.f / D.RadiusFrac);
 		D.Phase += Hemi * Vt / FMath::Max(R, 1.f) * D.Speed * DeltaSeconds;
-		const float H = D.Height * (0.4f + 0.6f * Strength) + 20.f * FMath::Sin(VisualTime * 2.f + D.Phase);
+		const float H = D.Height + 0.35f;
 		const FVector P = Base + FVector(FMath::Cos(D.Phase) * R * 100.f, -FMath::Sin(D.Phase) * R * 100.f, H * 100.f);
-		const float S = D.Scale * (Strength > 0.05f ? 1.f : 0.f);
-		DebrisTransforms[K] = FTransform(FRotator(D.Phase * 57.f, D.Phase * 31.f, 0.f), P, FVector(S));
+		const float S = bSpray ? 0.f : D.Scale * FMath::Clamp(Strength * 4.f, 0.f, 1.f)
+			* FMath::Clamp(H * 0.55f, 0.f, 1.f) * (1.f - 0.45f * WetGround);
+		DebrisTransforms[K] = FTransform(FRotator(D.Phase * 57.f, D.Phase * 31.f, VisualTime * 140.f * D.Speed), P,
+			FVector(S, S * D.Speed * 0.48f, S * (0.14f + 0.1f * (K % 4))));
 	}
 	FallbackDebris->BatchUpdateInstancesTransforms(0, DebrisTransforms, true, true, true);
 	if (FunnelMesh->IsVisible()) UpdateFunnelMesh(DeltaSeconds); // last: it also places the wall cloud

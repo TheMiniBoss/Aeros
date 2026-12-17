@@ -84,6 +84,9 @@ public:
 
 	UFUNCTION(BlueprintPure, Category = "Aeros|Tornado")
 	int32 GetParentStormId() const { return ParentStormId; }
+	UPROPERTY(Replicated, BlueprintReadOnly, Category="Aeros|Tornado")
+	bool bSatellite = false;
+	FVector OrbitOffset() const;
 
 	/** Where a storm's tornado stands: just behind the updraft (~1 km) on the mesocyclone's side (right of the
 	 *  motion in the northern hemisphere, Side = 1; left in the southern one, Side = -1), under the wall cloud
@@ -164,7 +167,9 @@ protected:
 	float ShapeProfile(EAerosTornadoShape InShape, float T) const;
 
 private:
-	struct FDebris { float RadiusFrac, Height, Phase, Speed, Scale; };
+	struct FDebris { float RadiusFrac, Height, Phase, Speed, Scale; float Rise = 0.f, Radial = 0.f; };
+	float SurfaceTimer = 0.f, WetGround = 0.f, Moisture = 0.8f;
+	bool bSpray = false;
 	TArray<FDebris> Debris;
 	TArray<FTransform> DebrisTransforms;
 	float PhysicsTimer = 0.f;
@@ -179,7 +184,7 @@ private:
 	float RenderSubPhase = 0.f;  // radians, orbit of the sub-vortices
 	float SpinSign = 1.f;        // cyclonic: counter-clockwise in the north
 
-	float ParentCheckTimer = 0.f;
+
 	// Stays under its parent's mesocyclone (behind the updraft, on its right flank, where it was born):
 	// the storm moves in simulated time, so at x60 a tornado on its own track was left under clear sky.
 	bool bHasAnchor = false;

@@ -1,6 +1,8 @@
 // Copyright Aeros. All Rights Reserved.
 
 #include "AerosWeatherSubsystem.h"
+#include "AerosWeatherRecording.h"
+#include "Kismet/GameplayStatics.h"
 #include "AerosWeatherModule.h"
 #include "AerosWeatherSettings.h"
 #include "AerosSimulationThread.h"
@@ -106,6 +108,12 @@ void UAerosWeatherSubsystem::StartSimulation(const FAerosSimulationSettings& Set
 	StopSimulation();
 
 	ActiveSettings = Settings;
+	ClockDebt = 0;
+	if (CloudManager) CloudManager->ResetTracks();
+	ReplayUntil = -1;
+	bRestoring = bReplayPlayback = false;
+	Recording = NewObject<UAerosWeatherRecording>(this);
+	Recording->Initial = Settings;
 	SimThread = MakeUnique<FAerosSimulationThread>(ActiveSettings);
 	if (UAerosWeatherSettings::Get()->bUseWorkerThread)
 	{
@@ -115,6 +123,8 @@ void UAerosWeatherSubsystem::StartSimulation(const FAerosSimulationSettings& Set
 	DisplayTime = 0.0;
 	Current = SimThread->GetLatestSnapshot();
 	Previous = Current;
+	DisplayRate = 1.0;
+	if (Current) { ShownStorms = Current->Storms; ShownCyclones = Current->Cyclones; }
 	History.Reset();
 	if (Current) History.Add(Current);
 	LastLightningSeq = 0;
@@ -141,11 +151,53 @@ void UAerosWeatherSubsystem::StartSimulation(const FAerosSimulationSettings& Set
 		ActiveSettings.Seed, SimThread->IsThreaded() ? TEXT("worker thread") : TEXT("game thread"));
 }
 
+bool UAerosWeatherSubsystem::SaveWeather(const FString& Slot)
+{
+	if (!Recording || !SimThread || ReplayUntil >= 0 || Slot.IsEmpty() || GetWorld()->GetNetMode() != NM_Standalone) return false;
+	Recording->Duration = SimThread->GetSimTime();
+	Recording->Rate = ActiveSettings.TimeScale;
+	return UGameplayStatics::SaveGameToSlot(Recording, Slot, 0);
+}
+
+bool UAerosWeatherSubsystem::LoadWeather(const FString& Slot, bool bReplay)
+{
+	if (GetWorld()->GetNetMode() != NM_Standalone || Slot.IsEmpty()) return false;
+	auto* Saved = Cast<UAerosWeatherRecording>(UGameplayStatics::LoadGameFromSlot(Slot, 0));
+	if (!Saved || Saved->Version != 1 || !FMath::IsFinite(Saved->Duration) || Saved->Duration < 0) return false;
+	const auto& S = Saved->Initial;
+	if (S.GridSizeX < 16 || S.GridSizeY < 16 || S.GridSizeX > 1024 || S.GridSizeY > 1024) return false;
+	for (const auto& A : Saved->Actions)
+		if (A.At < 0 || A.At > Saved->Duration || (A.Type == 255 && A.Heights.Num() != S.GridSizeX * S.GridSizeY)) return false;
+	StartSimulation(S);
+	Recording = Saved;
+	bPaused = false;
+	ReplayUntil = Saved->Duration;
+	bReplayPlayback = bReplay;
+	bRestoring = !bReplay;
+	ActiveSettings.TimeScale = bReplay && Saved->Rate <= 0.f ? 1.f : Saved->Rate;
+	for (const auto& A : Saved->Actions)
+	{
+		if (A.Type == 255)
+		{
+			SimThread->Enqueue([Heights=A.Heights, Center=A.Position](FAerosSimulation& Sim){ Sim.SetElevation(Heights,Center); }, A.At);
+			continue;
+		}
+		if (A.Type == uint8(EAerosNetCommand::CustomSynoptic)) ActiveSettings.CustomSynoptic = A.Custom;
+		if (A.Type == uint8(EAerosNetCommand::WaterRegions)) ActiveSettings.WaterRegions = A.Water;
+		if (A.Type == uint8(EAerosNetCommand::DesertRegions)) ActiveSettings.DesertRegions = A.Desert;
+		ApplyNetCommand(A.Type, A.Position, A.Args, A.At);
+	}
+	return true;
+}
+
 void UAerosWeatherSubsystem::StopSimulation()
 {
 	if (StormManager) StormManager->ClearActors();
 	SimThread.Reset(); // joins the worker
 	Current.Reset();
+	ShownStorms.Reset();
+	DisplayTracks.Reset();
+	ShownCyclones.Reset();
 	Previous.Reset();
 	History.Reset();
 }
@@ -170,13 +222,23 @@ void UAerosWeatherSubsystem::Tick(float DeltaTime)
 	SimThread->SetTargetTime(TargetTime);
 	SimThread->TickSynchronous(); // no-op when threaded
 	PullSnapshot(DeltaTime);
-	MaybeFollowViewer();
+	if (ReplayUntil >= 0 && Current && Current->SimTime + 0.001 >= ReplayUntil)
+	{
+		UE_LOG(LogAeros, Display, TEXT("Aeros recording reached %.2f seconds"), Current->SimTime);
+		TargetTime = ReplayUntil;
+		DisplayTime = ReplayUntil;
+		ReplayUntil = -1;
+		bPaused = bReplayPlayback;
+		bRestoring = bReplayPlayback = false;
+	}
+	if (bRestoring) return;
+	if (ReplayUntil < 0) MaybeFollowViewer();
 
-	UpdateTerrainSampling();
+	if (ReplayUntil < 0) UpdateTerrainSampling();
 	if (StormManager) StormManager->Tick(DeltaTime);
 	if (HazardManager) HazardManager->Tick(DeltaTime);
 	if (CloudManager) CloudManager->Tick(DeltaTime);
-	if (LiveWeather) LiveWeather->Tick(DeltaTime);
+	if (ReplayUntil < 0 && LiveWeather) LiveWeather->Tick(DeltaTime);
 	BroadcastEvents();
 
 	// ---- Debug draw ---------------------------------------------------------------
@@ -235,12 +297,20 @@ void UAerosWeatherSubsystem::UpdateViewer()
 void UAerosWeatherSubsystem::UpdateClock(float DeltaTime)
 {
 	const double SimNow = SimThread->GetSimTime();
+	if (bRestoring) { TargetTime = ReplayUntil; return; }
 	if (!bPaused)
 	{
-		TargetTime += double(DeltaTime) * ActiveSettings.TimeScale;
+		// Avoid advancing several minutes on a single stalled frame. Repay the
+		// debt gradually while keeping the worker and display on one clock.
+		const double RealDt = FMath::Max(0.0, double(DeltaTime));
+		const double Pay = FMath::Min(ClockDebt, RealDt * 0.12);
+		const double Advance = FMath::Min(RealDt + Pay, 0.09);
+		ClockDebt = FMath::Clamp(ClockDebt + RealDt - Advance, 0.0, 0.65);
+		TargetTime += Advance * ActiveSettings.TimeScale;
 	}
 	// Do not run away when the CPU cannot keep up: hold the clock back
 	TargetTime = FMath::Min(TargetTime, SimNow + FMath::Max<double>(ActiveSettings.MaxLagSeconds, SimThread->GetStepSeconds() * 2.0));
+	if (ReplayUntil >= 0) TargetTime = FMath::Min(TargetTime, ReplayUntil);
 }
 
 void UAerosWeatherSubsystem::PullSnapshot(float DeltaTime)
@@ -264,15 +334,20 @@ void UAerosWeatherSubsystem::PullSnapshot(float DeltaTime)
 	// speeds up or slows down smoothly to keep its distance, and holds (never jumps) if the data is late.
 	const double Step = SimThread->GetStepSeconds();
 	const double Oldest = History[0]->SimTime, Newest = History.Last()->SimTime;
-	const double Desired = TargetTime - 2.0 * Step;
+	const bool AtEnd = ReplayUntil >= 0.0 && Newest + 0.001 >= ReplayUntil;
+	const double Desired = AtEnd ? ReplayUntil : (bPaused ? DisplayTime : TargetTime - 2.0 * Step);
+	if (AtEnd) DisplayTime = ReplayUntil;
 	if (DisplayTime <= 0.0 || FMath::Abs(Desired - DisplayTime) > 20.0 * Step)
 	{
 		DisplayTime = Desired;   // start, or a big change (time-lapse switch, reset): no point gliding there
+		DisplayTracks.Reset();
+		DisplayRate = 1.0;
 	}
-	else if (!bPaused)
+	else if (!bPaused && !AtEnd)
 	{
 		const double Rate = FMath::Clamp(1.0 + (Desired - DisplayTime) / (4.0 * Step), 0.25, 3.0);
-		DisplayTime += double(DeltaTime) * ActiveSettings.TimeScale * Rate;
+		DisplayRate += (Rate - DisplayRate) * (1.0 - FMath::Exp(-double(DeltaTime) / 0.4));
+		DisplayTime += FMath::Min(double(DeltaTime), 0.09) * ActiveSettings.TimeScale * DisplayRate;
 	}
 	bDisplayWaiting = DisplayTime > Newest;
 	DisplayTime = FMath::Clamp(DisplayTime, Oldest, Newest);
@@ -287,6 +362,56 @@ void UAerosWeatherSubsystem::PullSnapshot(float DeltaTime)
 	Previous = History[FMath::Max(Hi - 1, 0)];
 	const double Lo = Previous->SimTime, HiT = Current->SimTime;
 	SnapshotAlpha = HiT > Lo ? float(FMath::Clamp((DisplayTime - Lo) / (HiT - Lo), 0.0, 1.0)) : 1.f;
+	// Resolve once per display frame for the cloud builder, actors and effects.
+	ShownStorms = FAerosSnapshot::InterpolateStorms(*Previous, *Current, SnapshotAlpha);
+	// Exact critically damped response to a linearly moving position over
+	// this frame. Keep velocity across snapshot boundaries and frame hitches.
+	++TrackFrame;
+	auto Follow = [&](int64 Id, const FVector& Goal) -> FVector
+	{
+		FDisplayTrack* State = DisplayTracks.Find(Id);
+		if (!State)
+		{
+			DisplayTracks.Add(Id, FDisplayTrack{Goal, Goal, FVector::ZeroVector, TrackFrame});
+			return Goal;
+		}
+		State->Frame = TrackFrame;
+		if (bPaused || DeltaTime < 1.e-6f) return State->Position;
+		const double Dt = DeltaTime;
+		// Filter accelerated motion once, upstream of the voxel field, bolt
+		// roots and funnels. Keep normal playback responsive.
+		const double Omega = FMath::Lerp(7.5, 2.25, FMath::Clamp((ActiveSettings.TimeScale - 5.0) / 55.0, 0.0, 1.0));
+		const double Decay = FMath::Exp(-Omega * Dt);
+		const FVector Travel = (Goal - State->Input) / Dt;
+		const FVector Rest = Travel * (2.0 / Omega);
+		const FVector Error = State->Position - State->Input + Rest;
+		const FVector Slope = State->Speed - Travel + Error * Omega;
+		State->Position = Goal - Rest + (Error + Slope * Dt) * Decay;
+		State->Speed = Travel + (State->Speed - Travel - Slope * (Omega * Dt)) * Decay;
+		State->Input = Goal;
+		return State->Position;
+	};
+	for (FAerosStormData& S : ShownStorms)
+	{
+		const FVector Shift = Follow(S.Id, S.UpdraftLocation) - S.UpdraftLocation;
+		S.UpdraftLocation += Shift;
+		S.Location += Shift;
+		if (!S.HailCoreLocation.IsZero()) S.HailCoreLocation += Shift;
+	}
+	ShownCyclones = Current->Cyclones;
+	for (FAerosCycloneData& C : ShownCyclones)
+	{
+		const auto* A = Previous->Cyclones.FindByPredicate([&C](const FAerosCycloneData& X) { return X.Id == C.Id; });
+		if (!A) continue;
+		C.Location = FAerosSnapshot::TrackPoint(A->Location, C.Location, A->Velocity, C.Velocity, HiT - Lo, SnapshotAlpha);
+		C.Location = Follow((int64(1) << 32) + C.Id, C.Location);
+		C.Velocity = FMath::Lerp(A->Velocity, C.Velocity, double(SnapshotAlpha));
+		C.MaxWind = FMath::Lerp(A->MaxWind, C.MaxWind, SnapshotAlpha);
+		C.CentralPressure = FMath::Lerp(A->CentralPressure, C.CentralPressure, SnapshotAlpha);
+		C.RadiusMaxWindKm = FMath::Lerp(A->RadiusMaxWindKm, C.RadiusMaxWindKm, SnapshotAlpha);
+	}
+	for (auto It = DisplayTracks.CreateIterator(); It; ++It)
+		if (It.Value().Frame != TrackFrame) It.RemoveCurrent();
 }
 
 void UAerosWeatherSubsystem::MaybeFollowViewer()
@@ -388,6 +513,15 @@ void UAerosWeatherSubsystem::IssueCommand(uint8 Type, const FVector& Location, c
 	{
 		UE_LOG(LogAeros, Warning, TEXT("Aeros: weather commands must be issued on the server."));
 		return;
+	}
+	if (ReplayUntil >= 0) return;
+	if (Recording && GetWorld()->GetNetMode() == NM_Standalone)
+	{
+		auto& A = Recording->Actions.AddDefaulted_GetRef();
+		A.Type = Type; A.Position = Location; A.Args = Params; A.At = SimThread->GetSimTime();
+		if (Type == uint8(EAerosNetCommand::CustomSynoptic)) A.Custom = ActiveSettings.CustomSynoptic;
+		if (Type == uint8(EAerosNetCommand::WaterRegions)) A.Water = ActiveSettings.WaterRegions;
+		if (Type == uint8(EAerosNetCommand::DesertRegions)) A.Desert = ActiveSettings.DesertRegions;
 	}
 	double ApplyAt = -1.0;
 	if (NetState)
@@ -726,6 +860,11 @@ void UAerosWeatherSubsystem::UpdateTerrainSampling()
 		TerrainCursor = -1;
 		const TArray<float> Heights = TerrainHeights;
 		const FVector Center = TerrainCenter;
+		if (Recording && GetWorld()->GetNetMode() == NM_Standalone)
+		{
+			auto& A = Recording->Actions.AddDefaulted_GetRef();
+			A.Type = 255; A.Position = Center; A.Heights = Heights; A.At = SimThread->GetSimTime();
+		}
 		SimThread->Enqueue([Heights, Center](FAerosSimulation& Sim) { Sim.SetElevation(Heights, Center); });
 	}
 }
@@ -756,6 +895,31 @@ FAerosWeatherSample UAerosWeatherSubsystem::GetWeatherAtLocation(FVector WorldLo
 	if (StormManager)
 	{
 		S.Wind += StormManager->GetVortexWindAt(WorldLocation);
+		for (const auto& Cell : ShownStorms)
+		{
+			if (Cell.DownburstMs < 2.f || !Cell.IsActive()) continue;
+			// Precipitation-driven divergent flow at the forward flank and
+			// weaker wrapping outflow at the rear of a rotating updraft.
+			const FVector Heading = Cell.Velocity.GetSafeNormal2D();
+			const FVector Side(-Heading.Y, Heading.X, 0);
+			const double Radius = FMath::Clamp(Cell.RadiusKm * 0.24, 0.9, 4.5) * 1.e5;
+			const double Height = FMath::Max(0.0, WorldLocation.Z - ActiveSettings.SeaLevelZ - S.Elevation * 100.0);
+			if (Height > 240000.0) continue;
+			auto Burst = [&](const FVector& Center, double Power, double R)
+			{
+				FVector D = WorldLocation - Center;
+				D.Z = 0;
+				const double X2 = D.SizeSquared() / (R * R);
+				if (X2 > 12.0) return;
+				S.Wind += D * (Power * FMath::Exp(0.5 - 0.5 * X2 - Height / 55000.0) / R);
+				S.Wind.Z -= Power * FMath::Exp(-1.6 * X2) * FMath::Clamp(Height / 40000.0, 0.0, 1.0)
+					* FMath::Clamp((240000.0 - Height) / 80000.0, 0.0, 1.0);
+			};
+			const FVector Front = Cell.HailCoreLocation.IsZero() ? Cell.UpdraftLocation + Heading * Radius : Cell.HailCoreLocation;
+			Burst(Front, Cell.DownburstMs, Radius);
+			Burst(Cell.UpdraftLocation - Heading * Radius + Side * (ActiveSettings.LatitudeDeg >= 0 ? 50000.0 : -50000.0),
+				Cell.DownburstMs * Cell.Mesocyclone * 0.65, Radius * 0.72);
+		}
 		S.WindSpeed = float(S.Wind.Size());
 		if (StormManager->IsInsideTornado(WorldLocation, 3.f)) S.Phenomenon = EAerosPhenomenon::Tornado;
 	}
@@ -793,18 +957,16 @@ UAerosWeatherSubsystem::FUpdateTimes UAerosWeatherSubsystem::GetUpdateTimes() co
 
 TArray<FAerosStormData> UAerosWeatherSubsystem::GetStorms(bool bIncludeDead) const
 {
-	// The display runs one step behind the simulation, between two published states (t and t+1), and
-	// every state has its own storm tracking: each storm glides from where it is at t to where it is at
-	// t+1, then on to t+2 (they jumped when they were tracked once a simulated minute and extrapolated)
+	// All visual consumers share the same interpolated states.
 	if (!Current) return TArray<FAerosStormData>();
-	TArray<FAerosStormData> Storms = FAerosSnapshot::InterpolateStorms(Previous ? *Previous : *Current, *Current, SnapshotAlpha);
+	TArray<FAerosStormData> Storms = ShownStorms;
 	if (!bIncludeDead) Storms.RemoveAll([](const FAerosStormData& S) { return !S.IsActive(); });
 	return Storms;
 }
 
 TArray<FAerosCycloneData> UAerosWeatherSubsystem::GetCyclones() const
 {
-	return Current ? Current->Cyclones : TArray<FAerosCycloneData>();
+	return ShownCyclones;
 }
 
 bool UAerosWeatherSubsystem::GetNearestStorm(FVector WorldLocation, FAerosStormData& OutStorm, float MaxDistanceKm) const
@@ -874,6 +1036,19 @@ namespace
 		{
 			if (UAerosWeatherSubsystem* Sub = SubFromWorld(World); Sub && Args.Num() > 0)
 				Sub->SetScenario(static_cast<EAerosScenario>(FMath::Clamp(FCString::Atoi(*Args[0]), 0, 10)));
+		}));
+
+	FAutoConsoleCommandWithWorldAndArgs CmdRecording(
+		TEXT("aeros.Weather"), TEXT("aeros.Weather save|load|replay [slot]"),
+		FConsoleCommandWithWorldAndArgsDelegate::CreateLambda([](const TArray<FString>& Args, UWorld* World)
+		{
+			auto* Sub = SubFromWorld(World);
+			if (!Sub || Args.IsEmpty()) return;
+			const FString Slot = Args.Num() > 1 ? Args[1] : TEXT("AerosWeather");
+			const FString Op = Args[0].ToLower();
+			const bool Ok = Op == TEXT("save") ? Sub->SaveWeather(Slot) :
+				((Op == TEXT("load") || Op == TEXT("replay")) && Sub->LoadWeather(Slot, Op == TEXT("replay")));
+			UE_LOG(LogAeros, Display, TEXT("Aeros recording %s %s %s"), *Op, *Slot, Ok ? TEXT("OK") : TEXT("failed"));
 		}));
 
 	FAutoConsoleCommandWithWorldAndArgs CmdTimeScale(

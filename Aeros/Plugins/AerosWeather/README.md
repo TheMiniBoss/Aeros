@@ -56,7 +56,7 @@ Une fin d'après-midi de supercellules (16 h → 20 h 30, temps ×2 : les orages
 | Clic droit (maintenu) | zoom ×4 (viseur) |
 | Clic gauche ou **Espace** | photo |
 | **T** | trajet rapide : à ≈ 4 km de la tornade la plus proche (sinon de la supercellule), hors de la pluie ; l'horloge avance de 10 min |
-| **Échap** ou **P** | pause (la météo s'arrête) ; en pause, **Entrée** finit la journée |
+| **Échap** ou **P** | Mettre en pause et libérer la souris. Réappuyer pour reprendre la conduite. En pause, **Entrée** termine la journée. |
 | **Retour arrière** | menu |
 
 Pas de touches de fonction (F1-F12) dans la démo jouable : elles servent souvent au débogage du moteur.
@@ -81,7 +81,7 @@ Options de test : `-AerosChase` (saute le menu), `-AerosChaseAuto` (pilote autom
 | N / M, J / K | −/+ 1 heure, −/+ 1 mois |
 | R | radar : réflectivité / vitesse / type de précipitation / **risques** (crue, sable, cendre, tsunami) |
 | X | debug 3D (zones d'orage, flèches de vent) |
-| **Échap** | menu pause : la météo s'arrête ; Reprendre, Menu principal (chasseur d'orages), Quitter |
+| **Échap** | Ouvrir le menu de pause et libérer la souris. La navigation se fait au clavier. Reprendre restaure le mode de souris précédent. |
 | F1 / Tab | affichage : **simple** → expert → radar seul → caché → aide |
 | **F2** | **visite guidée** : 11 étapes (orage, éclairs de nuit, tornade, volcan, séisme, tsunami, crue, haboob, blizzard), chacune expliquée à l'écran |
 
@@ -196,24 +196,69 @@ Blueprint : `Get Aeros Weather`, `Get Weather At`, `Describe Weather`, événeme
 * Niagara `RainSystem`, `SnowSystem`, `HailSystem` : paramètres utilisateur `Intensity` (float), `Wind` (vector m/s), `HailSize` (mm).
 * `StormSystem` : `SpawnRate` (= intensité × 1000, comme la roadmap), `Intensity`, `HailSize`, `Mesocyclone`.
 * `TornadoSystem` : `Strength`, `CoreRadius`, `MaxWind`. `LightningSystem` : `Start`, `End`.
-* Sons : pluie, impacts de grêle, tonnerre (retard = distance / 343 m/s), tornade, vent.
+* Les sons configurés pour la pluie, les impacts de grêle, le tonnerre, les tornades et le vent restent prioritaires. Si la pluie ou le tonnerre n’a pas de fichier audio, `bProceduralWeatherAudio` active la synthèse correspondante par défaut.
+* Le tonnerre part du tracé de l’éclair. Le délai associe l’instant du premier retour au trajet à 343 m/s, indépendamment de la vitesse de simulation météo. La position de l’auditeur est suivie jusqu’à 120 ms avant l’arrivée, puis la synthèse démarre sur un thread de travail. Les différentes portions du canal alimentent le grondement sur une fenêtre de 8 s. Le mixage limite la synthèse à six voix simultanées. Deux requêtes de collision statique par décharge permettent d’atténuer les aigus derrière un obstacle et d’estimer une première réflexion sur le plan du sol local. Les échos tardifs sont synthétiques.
+* Pour écouter les exemples, compiler `Tests/Standalone/thunder.cpp` en C++20 et passer un dossier de sortie existant en argument. Les WAV à 450 m et à 5 km commencent à la première arrivée sonore.
+* Le contrôleur transmet le vent près de la caméra aux feuillages compatibles avec le vent directionnel Unreal, dont SpeedTree. Désactiver `bDriveFoliageWind` si la scène possède déjà sa propre source. Les matériaux génériques peuvent lire `AerosWind` dans la collection météo.
+* Le sol de démonstration utilise la saturation de la surface et le bruit du terrain pour réduire la rugosité dans les flaques. Le ruissellement est calculé sur la grille hydrologique. Les rebonds de grêle du rendu de secours utilisent la hauteur du sol sous la caméra.
+* En cas de séparation, la nouvelle cellule peut hériter d’une partie de l’enclume du parent. En cas de fusion, une cellule absorbée dans le cœur d’une plus grande transmet son enclume. Ces événements sont estimés à partir des centres et rayons suivis.
+
+### Espèces et prévisualisation
+
+Le HUD de la démo et les champs Blueprint `LowSpecies`, `MidSpecies` et `HighSpecies` de `FAerosWeatherSample` indiquent l'espèce dominante de chaque étage. `CumulusSpecies` reste disponible pour les intégrations existantes. Les noms suivent le [tableau des espèces de l’OMM](https://cloudatlas.wmo.int/en/clouds-species-and-genera-most-frequently-occur-table.html). Le choix des formes utilise des approximations propres à Aeros.
+
+| Couche | Diagnostic et forme |
+| --- | --- |
+| Altocumulus | Le vent à 500 hPa projeté sur la pente favorise les lentilles stationnaires en air stable. Une couche instable produit des tourelles sur un banc continu ou des flocons isolés selon sa couverture. |
+| Cirrus | Le cisaillement sur 6 km accentue les crochets. Une forte couverture épaissit les amas de glace. |
+| Cirrostratus et stratus | Les voiles élevés deviennent fibreux avec le cisaillement. Les nappes basses peu couvertes se déchirent. |
+| Cumulus et cumulonimbus | La profondeur distingue humilis, mediocris et congestus, puis calvus et capillatus pour les cumulonimbus. La transition du rendu vers la glace dépend aussi de l’altitude. |
+| Enclume | Les poches pendantes de mamma, souvent appelées mammatus, se forment sous l’enclume. Elles peuvent accompagner un autre profil. |
+
+`SpeciesMap` transporte quatre poids continus sur la grille météo. Les transitions se font par interpolation entre les cases et les instantanés. Les détails des tours montent plus vite que ceux des petits cumulus. La pause de la simulation arrête cette évolution.
+
+Dans la console de la démo, saisir par exemple `r.AerosClouds.Preview 2` pour examiner les tourelles. Le mode de prévisualisation agit sur le tracé volumétrique et ses ombres. La simulation, les indications du HUD et les autres effets météo continuent normalement.
+
+| Valeur de `r.AerosClouds.Preview` | Profil |
+| --- | --- |
+| 0 | Simulation normale, valeur par défaut |
+| 1 | Altocumulus lenticularis |
+| 2 | Altocumulus castellanus |
+| 3 | Altocumulus floccus |
+| 4 | Cirrus fibratus |
+| 5 | Cirrus uncinus |
+| 6 | Cirrus spissatus |
+| 7 | Cumulus |
+| 8 | Mamma sous une enclume à 12,4 km |
+| 9 | Stratus |
+| 10 | Stratocumulus |
+| 11 | Nimbostratus |
+| 12 | Cirrostratus |
+| 13 | Cirrocumulus |
+
+Pour comparer les profils sur une même machine, ajouter `-AerosTourQuit -AerosCloudGallery -ExecCmds=ShowHUD -AerosTourExec=profilegpu` au lancement de la démo technique. Les captures `Cloud_01.png` à `Cloud_13.png` se trouvent dans `Saved/Screenshots/WindowsEditor/AerosTour`. Pour limiter la visite aux lenticulaires et aux castellanus, ajouter `-AerosTourOnly=1,2`. Le profilage donne une mesure ponctuelle par image dans le journal Unreal.
+
+Les lentilles restent au-dessus du relief tandis que les stries dérivent. Les cellules de l'étage moyen reçoivent un éclairage modulé par leur relief. Pour la glace peu opaque, le rendu estime la lumière transmise à partir de la densité locale. Les tours orageuses et les cumulus conservent le tracé complet vers le soleil.
 
 ### Rendu des nuages (module `AerosCloudRender`, `r.AerosClouds 1` par défaut)
 
 Le `VolumetricCloud` du moteur reprojette son historique avec le seul mouvement de la caméra : le vent, l'évolution des nuages et les éclairs le faisaient scintiller (« dither »). Le plugin trace donc ses nuages lui-même, dans une extension de vue (`FAerosCloudViewExtension`, passe `BeforeDOF`, shaders dans `Shaders/Private/AerosClouds.usf` et `AerosCloudDensity.ush`). Le `VolumetricCloud` est caché tant que `r.AerosClouds` vaut 1 ; à 0 on retrouve l'ancien chemin et son matériau.
 
-* **Densité** : le même champ que l'ancien matériau (cumulus cellulaires, tours, enclumes, nuages en plateau, grille voxel, voile de pluie), sur des bruits 3D générés au démarrage (`AerosCloudNoise`, C++ pur, tuilables, 4 canaux normalisés : Perlin-Worley + Worley 8/16/32 ; détail Worley 4/8/16 + fbm). LOD continu : chaque octave de détail rejoint sa moyenne avec la distance (`AerosCloudOctaves` : 4 près, 1 au-delà de ~11 km), pas de saut de mip.
-* **Tracé** : un pixel sur 4 (1 sur 16 à `Quality 0`), décalé à chaque image dans son bloc ; l'accumulation se fait en pleine résolution, donc chaque pixel reçoit son propre rayon toutes les 4 images (net, pas un agrandissement bilinéaire). Départ à la caméra quand elle est dans les nuages, pas de 60 m près → 500 m loin, pas doublés dans l'air vide, sortie à T < 0,01.
-* **Lumière** : soleil (phase double lobe g 0,6 / -0,25, 3 ordres de diffusion 0,25ⁿ / 0,8ⁿ), ombre vers le soleil sur 2,6 km (6 segments près, 3 loin), ciel = irradiance SH × couleur de la sky light, assombri en bas du nuage et sous une colonne épaisse ; albédo plus gris sous la pluie ; perspective aérienne du moteur devant le nuage (lointain bleuté).
-* **Temps** : accumulation par vue en pleine résolution (historique remis à zéro sur coupure de caméra, saut > 2 km, changement de taille, trou de temps), relue en Catmull-Rom (une lecture bilinéaire floutait à chaque image en mouvement), reprojetée avec la caméra et une profondeur lissée dans le temps (plus d'ondulation), en essayant deux mouvements, celui des orages et la dérive du vent (cumulus, bruit), et en gardant le plus cohérent ; découpage par variance en YCoCg. Détail fin (Worley 62-125 m) sous ~1,4 km de la caméra seulement.
+* **Nuages bas** — Les cumulus se développent en tourelles décalées sur une base commune. Les stratocumulus forment des rouleaux discontinus. La pluie renforce l'opacité des nappes de stratus et de nimbostratus.
+* **Étages moyen et supérieur** — Les altocumulus forment des rangées de cellules arrondies, les altostratus une nappe ondulée. Les cirrus suivent le vent d'altitude avec des filaments courbes. Les cirrostratus forment un voile et les cirrocumulus de petits amas. Chaque étage reçoit sa propre modulation de lumière ambiante.
+* **Orages** — Le bruit 3D déforme les bords des tours de la grille voxel et étire les cristaux de l'enclume dans la direction du vent d'altitude. Les textures de bruit sont générées au démarrage par `AerosCloudNoise`. Chaque octave de détail rejoint progressivement sa moyenne avec la distance.
+* **Tracé** — Le moteur trace un pixel sur quatre à chaque image (un sur seize en qualité 0). Le pas varie de 34 m près de la caméra à 500 m au loin et double dans l'air vide. Le rayon s'arrête quand la transmittance passe sous 1 %.
+* **Lumière** — Le tracé vers le soleil couvre 2,6 km. En qualité 2, six échantillons près de la caméra et cinq au loin permettent de distinguer les replis des tours. Le premier segment est le plus court pour préserver les liserés éclairés. Deux échantillons vers le haut modulent la lumière du ciel. La pluie assombrit les nuages et la perspective aérienne du moteur voile les reliefs lointains.
+* **Netteté en mouvement** — Le moteur reprojette l'image précédente en pleine résolution avec une interpolation de Catmull-Rom. Il compare le déplacement des orages à la dérive du vent pour choisir la meilleure correspondance. Après accumulation, un filtre renforce le contraste local dans les limites des valeurs voisines. Le résultat filtré ne revient pas dans l'historique.
 * **Éclairs** : jusqu'à 8 (`Aeros::TFlashList`, les plus brillants), ajoutés à chaque image sans passer par l'historique ; échelle physique plafonnée (discrets de jour, lumineux la nuit, pas de ciel blanchi).
 * **Ombres au sol** : carte 512² de transmittance sur 100 km autour de la caméra (recalée par pas de 1 km, un quart des lignes par image), lue par la fonction de lumière `M_AerosCloudShadow` du soleil ; la sky light baisse sous un ciel couvert.
-* **Coût** (RTX 4060, 1336×751, `Quality 2`) : 3,1-3,7 ms (`profilegpu`), GPU total +0,5 ms par rapport à l'ancien chemin.
+* **Coût** — L'ancienne mesure de 3,1 à 3,7 ms sur RTX 4060 à 1336×751 en `Quality 2` précède la refonte des formes et le second échantillon d'éclairage ambiant. Utiliser `profilegpu` pour mesurer le rendu actuel.
 
 | Variable | Rôle |
 |---|---|
 | `r.AerosClouds` | 1 rendu maison (défaut), 0 ancien `VolumetricCloud` |
-| `r.AerosClouds.Quality` | 0-3 : pas max 96 / 128 / 192 / 256, échantillons de soleil 3 / 4 / 6 / 8, tracé au quart de résolution à 0 (défaut 2) |
+| `r.AerosClouds.Quality` | De 0 à 3, avec 96 / 128 / 192 / 256 pas maximum et 3 / 4 / 6 / 8 échantillons de soleil. Le tracé répartit les pixels sur des blocs de 4×4, 3×3, 2×2 ou 2×2 selon le niveau. Le niveau 2 est actif par défaut et adapte les blocs en présence d’orages. |
+| `r.AerosClouds.StormScale` | Au niveau 2, en présence d’un orage ou d’une tornade hors prévisualisation, 0 sélectionne automatiquement des blocs de 3×3, ou 4×4 à partir de ×30. Régler à 2, 3 ou 4 pour forcer une taille. Le mode 4×4 réduit aussi le nombre de pas au loin et peut adoucir les détails en mouvement. |
 | `r.AerosClouds.HistoryBlend` | poids de l'image neuve dans l'accumulation (0,1) |
 | `r.AerosClouds.Ambient`, `r.AerosClouds.Haze` | échelle du ciel et de la perspective aérienne (1 = physique) |
 | `r.AerosClouds.Flash` | > 0 : éclairs de test près de la caméra ; < 0 : aucun éclair (mesures) |
@@ -221,6 +266,28 @@ Le `VolumetricCloud` du moteur reprojette son historique avec le seul mouvement 
 | `r.AerosClouds.LogResets` | 1 : journalise chaque remise à zéro de l'historique |
 
 Mesures dans la visite : `-AerosFlickerShots` (paire à 0,2 s), `-AerosFlickerOnSwap` (paire au moment d'un échange de grille voxel), `-AerosTourStepSeconds=N` (étapes après la première), `-AerosTourExec=profilegpu` (temps GPU dans le log à chaque capture), `-AerosTourMove=V` / `-AerosTourYaw=D` (caméra qui avance de côté en m/s et tourne en °/s pendant les étapes après la première : flou et ondulation en mouvement). Script de mesure : `Tests/Visual/flicker.py`.
+
+### Rendu des orages
+
+Le rendu volumétrique utilise la pluie évaporée sous la base pour dessiner les traînées de virga. L’humidité, le relief et le diamètre des grêlons au sol modulent les rideaux de précipitations. Leur couleur et leur opacité restent des approximations visuelles. Les mesures de pluie et de grêle du jeu restent celles de la simulation.
+
+Sur une supercellule, observer la partie haute de la tour pour voir le sommet pénétrant lors des fortes ascendances. Les filaments de glace suivent le vent en altitude. La pluie renforce les filaments visibles au bord de l’entonnoir. Les vortex secondaires apparaissent sur la forme multivortex.
+
+Le canal procédural des éclairs se développe en trois dimensions. Le tracé intranuageux privilégie les portions denses de la grille. Les ramifications s’allument puis s’éteignent selon leur temps d’arrivée. La lumière se répartit entre le nuage, le front de décharge et les branches actives, dans la limite globale de huit sources. Le tracé reste une approximation visuelle du phénomène électrique. Un système Niagara personnalisé garde son propre tracé.
+
+### Contrôle du rendu en mouvement
+
+Pour comparer le coût GPU dans la démo, ajouter ces arguments à la commande de lancement Unreal, puis répéter avec `-AerosTourTimeScale=60`.
+
+```text
+-game -RenderOffscreen -unattended -nosound -windowed -ForceRes -ResX=1280 -ResY=720 -AerosTourQuit -AerosTourOnly=1,6,4 -AerosTourStrike -AerosTraceAnchors -AerosTornadoShape=7 -AerosTornadoCore=155 -AerosTornadoVmax=85 -AerosTourStepSeconds=6 -AerosTourShotEvery=2 -AerosTornadoCam=2.2,90,400 -AerosTourScale1=205 -AerosTourTimeScale=3 -AerosTourSettle=4 -AerosTourLookAlt=6 -ExecCmds=ShowHUD -AerosTourExec=profilegpu
+```
+
+Dans le journal, relever le temps inclusif GPU de `AerosClouds` pour chaque scène. Chaque mesure correspond à une image. Le profil de la scène des éclairs dépend de l’instant du flash. Pour examiner la traversée d’une supercellule, remplacer la sélection par `-AerosTourOnly=1,3` et ajouter `-AerosSupercellCam=0.8,4,5,0 -AerosTourMove=350`.
+
+Les lignes `Aeros attach tornado` donnent les coordonnées horizontales du pied et du sommet en centimètres, le temps de jeu en secondes et la densité de la grille au point d’attache. Le relevé concerne les entonnoirs affichés à moins de 8 km. Pour estimer la vitesse, comparer uniquement les images consécutives du même entonnoir et exclure les changements de caméra. Plusieurs tornades peuvent partager un même identifiant d’orage.
+
+Pour comparer deux passages avec une seule tornade, utiliser `python Tests/Visual/tour_metrics.py avant.log apres.log` depuis le répertoire du plugin. Les vitesses sont exprimées par seconde de jeu à l’écran, donc amplifiées en accéléré. Le script exclut les intervalles supérieurs à 80 ms. La densité mesurée concerne les points affichés et ne détecte pas les disparitions entre deux relevés.
 
 ### Tornades dans les nuages (`r.AerosClouds 1`)
 
@@ -231,7 +298,7 @@ Avec le rendu maison, l'entonnoir, le nuage-mur et la poussière font partie du 
 * **Formes** : elles viennent des paramètres (vent, cœur, base, âge) : cône, corde penchée et courbée en fin de vie, wedge plus large que haut (cœur large, base basse), multi-vortex (EF4+, 2 tirages sur 3 : 3 à 5 petits tourbillons qui tournent dans un voile ; ils se fondent en un seul entonnoir pendant la phase corde).
 * **Orage qui tourne** (sans tornade, `FAerosCloudStorm`, 4 orages au plus) : nuage-mur en cuvette sous le mésocyclone, qui s'abaisse et s'élargit à mesure que la rotation s'organise, avec des bandes en spirale qui tournent ; stries en tire-bouchon sur la moitié basse de la tour (fortes sur une LP, faibles sur une HP), effacées au-delà de 15-30 km.
 * **Autour** : nuage-mur en cuvette sous la base (bord déchiqueté, stries en spirale qui tournent lentement, descente limitée à 30 % de la hauteur de la base), poussière au sol là où le vent dépasse ~30 m/s (embruns au-dessus de la mer).
-* **Rendu** : au plus 4 tornades (les plus proches, avec un fondu d'1 s quand l'ensemble change) ; la base est le LCL de l'orage, borné à 0,3-3 km comme la grille voxel ; le tracé trouve le volume de chaque tornade sur le rayon et y fait des pas fins (30 m près de l'entonnoir), sans jamais l'enjamber ; l'accumulation répond plus vite sur l'entonnoir (masque du tracé). Coût mesuré : +0,1 ms pour un cône d'un tiers d'écran à 2 km, ≈ 6 ms au total caméra à 300 m de deux entonnoirs.
+* **Rendu** — Le moteur affiche les quatre tornades les plus proches avec un fondu d'une seconde. La base suit le niveau de condensation de l'orage, entre 0,3 et 3 km. Deux rotations animent les stries de l'entonnoir et les panaches de poussière. Près du cœur, le pas du tracé varie de 6 à 30 m selon le rayon de condensation, dans la limite de 100 pas fins par rayon. Le masque de la tornade accélère la mise à jour de l'image accumulée.
 
 | Variable / option | Rôle |
 |---|---|
@@ -240,7 +307,16 @@ Avec le rendu maison, l'entonnoir, le nuage-mur et la poussière font partie du 
 | `-AerosTornadoCam=Dist,Alt,LookAlt` | cadrage de l'étape tornade (km, m, m ; distance négative = l'autre côté) ; défaut 2 km, 60 m, 250 m |
 | `-AerosTornadoVmax=`, `-AerosTornadoCore=`, `-AerosTornadoSubs=`, `-AerosTornadoAge=` | galerie : vent max (m/s), cœur (m), sous-tourbillons, âge (0-1) ; l'étape de la visite démarre à 0,5 (le pic) |
 | `-AerosTornadoLCL=` | force la base de l'entonnoir (m) ; attention, elle ne bouge pas la base du nuage visible |
+| `-AerosTornadoShape=N` | 0 corde, 1 aiguille, 2 cône, 3 colonne, 4 concave, 5 sablier, 6 coin, 7 multivortex. Le profil suit la condensation et s’amincit en fin de vie. |
+| `-AerosTourStrike` | Déclenche un éclair nuage-sol trois secondes après le début de l’étape 4. Le test vise un orage proche, ou un point à 6,5 km devant la caméra en l’absence d’orage. |
+| `-AerosTraceAnchors` | Journalise les coordonnées en cm du pied et du sommet des tornades proches, la densité au raccord et les canaux d’éclairs. À réserver aux tests. |
 | `-AerosTourShotEvery=N` | une capture toutes les N secondes de l'étape (`<étape>_tNNN.png`) |
+
+### Suivi des orages
+
+Les orages, cyclones et effets liés utilisent les positions interpolées de la météo affichée. Les points de raccord sont vérifiés dans les deux grilles de densité en cours de fondu, avant le bruit fin du shader. Un éclair nuage-sol conserve son point d’impact et les deux extrémités d’un éclair intranuageux suivent le même orage.
+
+Pendant le chargement de la grille ou en cas de perte du parent, le rendu volumétrique peut masquer momentanément un entonnoir. Les effets physiques restent actifs. Un éclair sans point dense peut encore produire une lueur et du tonnerre. Les effets sans parent, notamment la foudre volcanique, conservent leur placement propre.
 
 ### Matériaux
 
@@ -262,7 +338,28 @@ Simulation : x = est, y = nord. Unreal : X = est, **−Y = nord**. Toutes les AP
 * `Session Frontend → Automation → Aeros` : thermodynamique, scénario supercellule, déterminisme, catastrophes (crue, tsunami, haboob, cendres, blizzard).
 * Sans Unreal : `Tests/Standalone` (`./build.sh` ou `build.bat`) compile le cœur et lance les mêmes tests en quelques minutes, plus les tests des bruits de nuages (tuilables, étendue, canaux décorrélés, déterminisme) et de la liste d'éclairs. Voir `Tests/Standalone/README.md`.
 
+## Sauvegarde et relecture météo en solo
+
+Dans la console Unreal, le nom de la sauvegarde est facultatif. Par défaut, le plugin utilise `AerosWeather`.
+
+| Commande | Fonction |
+|---|---|
+| `aeros.Weather save Orage1` | Écrit ou remplace la session météo dans SaveGames. |
+| `aeros.Weather load Orage1` | Recalcule les étapes enregistrées puis reprend la météo. |
+| `aeros.Weather replay Orage1` | Rejoue la météo depuis le début et la met en pause au temps enregistré. `aeros.TimeScale 60` accélère la lecture. |
+
+Les fonctions Blueprint `SaveWeather` et `LoadWeather` utilisent le même mécanisme. La sauvegarde stocke le scénario, la graine, les commandes météo datées et les relevés de terrain. Le coût de reprise dépend de la durée simulée. Les actions personnalisées soumises directement au thread, les acteurs, les dégâts Chaos, la caméra et le son ne sont pas sérialisés. Les événements visuels peuvent différer lors de la relecture.
+
+## Orages, radar et environnement
+
+* Dans la démo technique, R parcourt les six vues du radar. La vitesse radiale utilise une hauteur de faisceau variable. La rotation représente le rotationnel horizontal à 850 hPa et la vue de rafales montre la divergence du vent au sol. Ces diagnostics dépendent de la résolution de la grille.
+* La forme, le vent et l’historique des cellules alimentent les indications ligne de grains, ligne en arc et derecho potentiel. La mention de derecho est une estimation interne au jeu. Les courants descendants des deux flancs influencent le vent interrogé localement.
+* La grille GPU de 96 × 96 × 48 autour du premier orage sélectionné couvre 18 à 42 km selon la distance de vue. Elle transporte des quantités normalisées d’eau liquide, de glace et de précipitations et estime une vitesse verticale. Le calcul CPU reste la référence du gameplay. Le niveau de qualité 0 coupe cette grille.
+* Les arcs et halos, l’irisation, les rayons solaires et la brume sont approximés au moment de la composition de l’image. La pluie près de la caméra déclenche les arcs. Le halo lunaire dépend du second éclairage atmosphérique.
+* Une décharge sur un sol chaud et sec peut amorcer un foyer. La fumée est transportée par le vent. La saturation des pentes produit un indice de glissement. Ces champs influencent les cartes et le rendu, sans déplacement du maillage du terrain.
+* La carte locale des traces et du ruissellement couvre 20,48 km à 80 m par pixel. Les traces des tornades persistent sur la session dans une limite de 4 096 échantillons. Les chenaux suivent le débit simulé, avec une largeur visuelle approximative. La mer utilise la vitesse du vent pour moduler ses normales.
+
 ## Suite (roadmap)
 
-* Compute shaders (RDG) si besoin de grilles plus fines (phase 6).
-* Rivières à l'échelle sous-maille, glissements de terrain, incendies de forêt, assets Niagara/MetaSounds dédiés.
+* Étendre la simulation 3D GPU au-delà du premier orage et valider le couplage avec la grille CPU.
+* Raffiner le routage des rivières, la propagation du feu entre cellules, les glissements avec déplacement du terrain et les assets Niagara/MetaSounds.

@@ -17,7 +17,7 @@ int2   ViewMin;
 int2   HalfSize;
 int2   FullSize;
 float  AmbientScale;
-int    TraceScale;     // full-res pixels per traced pixel (2, or 4 at quality 0)
+int    TraceScale;     // 2, 3 or 4 full-resolution pixels per axis
 int2   JitterOffset;   // this frame's traced pixel inside each TraceScale x TraceScale block
 int    MaxSteps;
 int    LightSteps;
@@ -69,50 +69,37 @@ float CloudPhase(float c, float Scale)
 	return lerp(HG(c, 0.6 * Scale), HG(c, -0.25 * Scale), 0.3);
 }
 
-float OpticalDepthAlong(float3 P, float3 L, float DistKm, float Octaves, const float Seg[6], int Num)
+// One probe loop for both hemispheres. Sharing the expensive density body
+// avoids unrolling multiple copies into the march, even at cinematic quality.
+float2 IncidentDepth(float3 P, float3 Sun, float Distance, float Oct, float Xi,
+	uint Kind, bool Funnel, bool NeedSky)
 {
-	float od = 0.0;
-	float t = 0.0;
-	for (int i = 0; i < Num; ++i)
+	int Count = Kind == 1u ? min(4, LightSteps) : LightSteps;
+	// Dither the LOD boundary instead of tracing both entire shadow rays.
+	if (smoothstep(7.0, 10.0, Distance) > frac(Xi * 13.0))
+		Count = min(Count, Kind == 4u ? 4 : 5);
+	if (Funnel) Count = 4;
+	float Growth = Count >= 4 ? 2.05 : 1.7;
+	float d = 2.6 * (Growth - 1.0) / (pow(Growth, float(Count)) - 1.0);
+	float2 Depth = 0.0;
+	float Along = 0.0;
+	[loop] for (int j = 0; j < Count + (NeedSky ? 2 : 0); ++j)
 	{
-		float3 Q = P + L * (t + Seg[i] * 0.5);
-		if (Q.z < SlabTopKm && Q.z > 0.0)
+		bool Sky = j >= Count;
+		if (j == Count) Along = 0.0;
+		if (Sky) d = j == Count ? 0.36 : 1.64;
+		else if (Funnel) d = j == 0 ? 0.032 : j == 1 ? 0.105 : j == 2 ? 0.35 : 1.55;
+		float3 Q = P + (Sky ? float3(0,0,1) : Sun) * (Along + d * (Sky ? 1.0 - Xi : Xi));
+		[branch] if (Q.z > 0.0 && Q.z < SlabTopKm && (Sky ? Depth.y < 36.0 : Depth.x < 18.0))
 		{
-			od += AerosCloudExtinction(AerosCloudDensity(Q, DistKm, Octaves)) * Seg[i];
+			float Level = Sky ? 1.0 : min(Oct, Funnel ? 2.0 : 2.5);
+			float OD = AerosCloudExtinction(AerosCloudDensity(Q, Distance, Level, false)) * d;
+			Depth += Sky ? float2(0, OD) : float2(OD, 0);
 		}
-		t += Seg[i];
+		Along += d;
+		d *= Growth;
 	}
-	return od;
-}
-
-// N segments growing x1.7 over 2.6 km towards the light.
-float OpticalDepthGrowing(float3 P, float3 L, float DistKm, float Octaves, int N)
-{
-	float d = 2.6 * 0.7 / (pow(1.7, float(N)) - 1.0);
-	float od = 0.0;
-	float t = 0.0;
-	for (int i = 0; i < N; ++i)
-	{
-		float3 Q = P + L * (t + d * 0.5);
-		if (Q.z < SlabTopKm && Q.z > 0.0)
-		{
-			od += AerosCloudExtinction(AerosCloudDensity(Q, DistKm, Octaves)) * d;
-		}
-		t += d;
-		d *= 1.7;
-	}
-	return od;
-}
-
-// Optical depth towards the sun: LightSteps segments near, 3 far (blended between 8 and 14 km,
-// so the switch never pops). Detail capped at 2 octaves.
-float LightOpticalDepth(float3 P, float3 L, float DistKm, float Octaves)
-{
-	float FarK = LightSteps > 3 ? smoothstep(8.0, 14.0, DistKm) : 1.0;
-	float Oct = min(Octaves, 2.0);
-	float odNear = FarK < 1.0 ? OpticalDepthGrowing(P, L, DistKm, Oct, LightSteps) : 0.0;
-	float odFar = FarK > 0.0 ? OpticalDepthGrowing(P, L, DistKm, Oct, 3) : 0.0;
-	return lerp(odNear, odFar, FarK);
+	return Depth;
 }
 
 // Sky light: the SH irradiance (diffuse convolution) evaluated up and down, averaged.
@@ -124,6 +111,64 @@ float3 SkySH(float3 N)
 	float3 I1 = float3(dot(View.SkyIrradianceEnvironmentMap[3], B), dot(View.SkyIrradianceEnvironmentMap[4], B), dot(View.SkyIrradianceEnvironmentMap[5], B));
 	float3 I2 = View.SkyIrradianceEnvironmentMap[6].xyz * (V.x * V.x - V.y * V.y);
 	return max(0.0, I0 + I1 + I2);
+}
+
+// Long shadow rays through storms use the two advected density grids.
+// Only the view ray and its near shadow sample need the turbulent skin.
+float StormExtinction(float3 Q)
+{
+	float3 U = AerosCloudVoxelUVW(Q.xy * 1e5, Q.z, RectCurCm);
+	if (any(abs(U - 0.5) > 0.5)) return 0.0;
+	float3 V = AerosCloudVoxelUVW(Q.xy * 1e5, Q.z, RectPrevCm);
+	float D = VolumeCur.SampleLevel(DataSampler, U, 0).r;
+	if (VolumeBlend < 1.0 && all(abs(V.xy - 0.5) < 0.48))
+		D = lerp(VolumePrev.SampleLevel(DataSampler, V, 0).r, D, VolumeBlend);
+	return 38.0 * smoothstep(0.18, 0.68, D);
+}
+
+// Storm-relative condensate, ice, precipitating water and vertical velocity.
+// The solver is visual only. Published gameplay and radar data remain deterministic.
+float4 AirRect;
+float4 OldAirRect;
+float4 AirStep;
+float4 Optics;
+Texture2D ImpactMap;
+Texture2D TrackMap;
+float4 TrackRect;
+Texture3D OldAir;
+Texture3D AirField;
+RWTexture3D<float4> NextAir;
+
+[numthreads(8,8,4)]
+void AirCS(uint3 Id : SV_DispatchThreadID)
+{
+	float3 U = (float3(Id) + 0.5) / float3(96,96,48);
+	float3 P = float3(AirRect.xy + (U.xy - 0.5) * AirRect.z, U.z * AirRect.w);
+	float3 Grid = AerosCloudVoxelUVW(P.xy * 1e5, P.z, RectCurCm);
+	float2 Q = VolumeCur.SampleLevel(DataSampler, saturate(Grid), 0).rg;
+	if (any(abs(Grid - 0.5) > 0.5)) Q = 0;
+	float Base = StormA[0].z + StormA[0].w;
+	float Height = saturate((P.z - Base) / max(1.0, StormB[0].x - StormA[0].w));
+	float2 R = (P.xy - StormA[0].xy - StormB[0].zw * max(P.z - Base, 0.0)) / max(StormB[0].y, 0.5);
+	float Core = exp(-1.6 * dot(R,R));
+	float W = 0.039 * Core * (1.0 - Height * Height) - 0.021 * Q.y;
+	float2 Flow = 0.016 * StormC[0].w * float2(-R.y,R.x) * Core
+		+ 0.011 * R * (Height - 0.44) + HighWindDir * (0.014 * Height);
+	float3 From = P - float3(AirStep.xy,0) - float3(Flow,W) * AirStep.z;
+	float3 V = float3((From.xy - OldAirRect.xy) / OldAirRect.z + 0.5, From.z / OldAirRect.w);
+	float Freeze = smoothstep(3.0, 7.8, P.z - StormA[0].z);
+	float4 State = float4(Q.x * (1.0 - Freeze), Q.x * Freeze, Q.y, W);
+	if (AirStep.w > 0.5 && all(abs(V - 0.5) < 0.5))
+	{
+		float4 Adv = OldAir.SampleLevel(DataSampler, V, 0);
+		Adv.z = OldAir.SampleLevel(DataSampler, V + float3(0,0,0.008 * AirStep.z / OldAirRect.w), 0).z;
+		float Dt = AirStep.z;
+		float Phase = (Adv.r * Freeze - Adv.g * (1.0 - Freeze)) * (0.06 * Dt);
+		float Fall = max(0.0, Adv.r - 0.58) * (0.032 * Dt);
+		Adv.rgb += float3(-Phase - Fall, Phase, Fall);
+		State = lerp(Adv, State, 1.0 - exp(-0.15 * Dt));
+	}
+	NextAir[Id] = State;
 }
 
 // ------------------------------------------------------------------ trace
@@ -147,6 +192,9 @@ void TraceCS(uint2 Id : SV_DispatchThreadID)
 	// The SH is normalised: the sky light colour carries its intensity (as in the engine's sky lighting).
 	float3 SkyAmb = View.SkyLightColor.rgb * 0.5 * (SkySH(float3(0, 0, 1)) + SkySH(float3(0, 0, -1))) * AmbientScale;
 
+	// Direction-only terms are constant for every step of the view ray.
+	float3 PhaseOrders = float3(CloudPhase(CosT, 1.0), CloudPhase(CosT, 0.5), CloudPhase(CosT, 0.25));
+	float NarrowPeak = HG(CosT, 0.83);
 	float3 Scat = 0.0;
 	float T = 1.0;
 	float DepthAcc = 0.0;
@@ -170,7 +218,8 @@ void TraceCS(uint2 Id : SV_DispatchThreadID)
 
 	if (t1 > t0)
 	{
-		const float UpSeg[6] = { 2.0, 0.0, 0.0, 0.0, 0.0, 0.0 };   // one sample 1 km above (sky light is low frequency)
+		float DiffuseOD = 0.0, DiffuseUntil = -1.0;
+		uint DiffuseKind = 99u;
 		// Tornado volumes along this ray: inside them the march takes fine steps (a funnel is 20-500 m
 		// wide), and a long stride never jumps over one.
 		float Tin[4];
@@ -185,12 +234,20 @@ void TraceCS(uint2 Id : SV_DispatchThreadID)
 			}
 		}
 		float Jitter = IGN(float2(Id), FrameIndex);
+		// Move light probes within each segment across frames. Fixed midpoints
+		// project copies of the cloud silhouette into its shaded side.
+		float LightXi = 0.09 + 0.82 * IGN(float2(Id.yx) + 17.0, FrameIndex + 7u);
 		float t = t0 + AerosCloudStepKm(t0) * Jitter;
 		int FineSteps = 0;
+		float CachedSky = 0.0;
+		float SkyUntil = -1.0;
+		float SunUntil = -1.0, FarSun = 0.0;
 		float LastEmptyStride = 0.0;   // length of the previous step when it crossed empty air
 		[loop] for (int i = 0; i < MaxSteps + 100 && t < t1 && T > 0.01; ++i)
 		{
 			float Step = AerosCloudStepKm(t);
+			if (TraceScale >= 3 && NumStorms > 0u)
+				Step *= 1.0 + (TraceScale == 4 ? 0.46 : 0.21) * smoothstep(2.0, 9.0, t);
 			bool bInTornado = false;
 			float NextIn = 1e9;
 			[unroll] for (uint k2 = 0; k2 < 4; ++k2)
@@ -201,16 +258,28 @@ void TraceCS(uint2 Id : SV_DispatchThreadID)
 			bool bNearFunnel = false;
 			if (bInTornado && FineSteps < 100)
 			{
-				++FineSteps;
-				// Fine steps where the funnel or the dust is, short ones elsewhere in the volume (never
-				// longer than the narrowest funnel bounds, so none is skipped)
-				bNearFunnel = AerosNearTornado(CameraKm + Dir * t);
-				Step = bNearFunnel ? 0.03 : min(Step, 0.08);
+
+				Step = min(Step, AerosTornadoStep(CameraKm + Dir * t, bNearFunnel));
+				if (bNearFunnel) ++FineSteps;
 			}
 			float3 P = CameraKm + Dir * t;
 			float Octaves = AerosCloudOctaves(t);
-			FAerosCloudSample Smp = AerosCloudDensity(P, t, Octaves);
-			if (Smp.Density > 0.001 && LastEmptyStride > 0.0)
+			FAerosCloudSample Smp = AerosCloudDensity(P, t, Octaves, true);
+			if (AirRect.z > 0.0 && Smp.LayerKind == 4u && !bNearFunnel)
+			{
+				float3 U = float3((P.xy - AirRect.xy) / AirRect.z + 0.5, P.z / AirRect.w);
+				float Border = max(abs(U.x - 0.5), abs(U.y - 0.5));
+				if (Border < 0.5 && U.z < 1.0)
+				{
+					float4 Air = AirField.SampleLevel(DataSampler, U, 0);
+					float Mix = 1.0 - smoothstep(0.4, 0.5, Border);
+					Smp.Density *= 1.0 + Mix * (0.23 * (Air.r + Air.g - 0.55) + 2.0 * Air.a);
+					Smp.Dark = saturate(Smp.Dark + Mix * (0.19 * Air.b - 0.085 * Air.g));
+				}
+			}
+			// Thin ice veils can be below the rain threshold over their entire depth.
+			bool Occupied = Smp.Density > (P.z >= 5.5 ? 0.00015 : 0.001);
+			if (Occupied && LastEmptyStride > 0.0)
 			{
 				// Came into a cloud on a double stride: back up and come in at the normal step, jittered.
 				// The start jitter only spans one normal step, so entries landed in the same half of every
@@ -222,40 +291,123 @@ void TraceCS(uint2 Id : SV_DispatchThreadID)
 				continue;
 			}
 			LastEmptyStride = 0.0;
-			if (Smp.Density > 0.001)
+			if (Occupied)
 			{
+				// Integrate broad rain shafts over longer segments below the deck.
+				// Retain fine spacing near the viewer and in the tornado cylinder.
+				if (!bInTornado && Smp.LayerKind == 5u && LightSteps <= 6)
+					Step *= 1.0 + 0.75 * smoothstep(0.35, 2.5, t) * (1.0 - smoothstep(0.065, 0.16, Step));
+				Step = min(Step, min(t1, NextIn) - t);
 				float Sigma = AerosCloudExtinction(Smp);
-				// In a funnel (dark anyway) 3 sun samples are enough
-				float od = bNearFunnel ? OpticalDepthGrowing(P, SunDir, t, min(Octaves, 2.0), 3) : LightOpticalDepth(P, SunDir, t, Octaves);
+				// For optically thin ice approximate the short remaining column from
+				// local extinction. Dense spissatus still casts volumetric shadows.
+				bool Wall = Smp.LayerKind == 6u;
+				bool FastStorm = LightSteps <= 6 && (Smp.LayerKind == 4u || Wall || bNearFunnel) && VolumeWeight > 0.99;
+				bool Column = Smp.LayerKind == 3u || Smp.LayerKind == 5u;
+				bool Thin = (Smp.LayerKind == 2u && Sigma < 1.2) || Column;
+				float ColumnOD = Column ? Smp.DeckOD : Sigma * 0.38;
+				float od;
+				[branch] if (Thin) od = ColumnOD / max(abs(SunDir.z), 0.24);
+				else if (FastStorm)
+				{
+					float NearD = bNearFunnel ? 0.055 : 0.14;
+					// The first probe stays within 140 m of this storm sample.
+					// Evaluate the actual vortex and wall there, without tracing
+					// unrelated cloud layers again for each fine funnel step.
+					float3 Probe = P + SunDir * (NearD * LightXi);
+					float GridSigma = StormExtinction(Probe);
+					float LocalSigma = lerp(Sigma, GridSigma, lerp(0.31,0.65,smoothstep(4.0,18.0,Sigma)));
+					[branch] if (Wall || bNearFunnel)
+					{
+						float VortexDark;
+						float3 VortexTint;
+						float Vortex = AerosTornadoDensity(Probe, VortexDark, VortexTint);
+						float WallSigma = 164.0 * AerosStormWallDensity(Probe);
+						LocalSigma = max(max(GridSigma, WallSigma), Vortex * 80.0 * (1.0 + 3.0 * VortexDark));
+					}
+					od = NearD * LocalSigma;
+					od += 0.36 * StormExtinction(P + SunDir * (NearD + LightXi * 0.36));
+					if (t >= SunUntil)
+					{
+						FarSun = 1.92 * StormExtinction(P + SunDir * (NearD + 0.36 + LightXi * 1.92));
+						SunUntil = t + 0.24;
+					}
+					od += FarSun;
+				}
+				else
+				{
+					bool ProbeSky = t >= DiffuseUntil || DiffuseKind != Smp.LayerKind || LightSteps > 6;
+					float2 Depths = IncidentDepth(P, SunDir, t, Octaves, LightXi, Smp.LayerKind, bNearFunnel, ProbeSky);
+					od = Depths.x;
+					if (ProbeSky)
+					{
+						DiffuseOD = Depths.y;
+						DiffuseKind = Smp.LayerKind;
+						DiffuseUntil = t + min(0.35, 0.10 + t * 0.014);
+					}
+				}
 				// Three scattering orders: contribution 0.4^n, optical depth 0.5^n, phase flattened 0.5^n. Light
 				// scattered many times reaches deep into a cumulus: its shaded side is grey-white, not sky blue.
 				float S = 0.0;
 				float a = 1.0;
 				float b = 1.0;
-				float c = 1.0;
+
 				[unroll] for (int n = 0; n < 3; ++n)
 				{
-					S += a * CloudPhase(CosT, c) * exp(-od * b);
+					S += a * PhaseOrders[n] * exp(-od * b);
 					a *= 0.4;
 					b *= 0.5;
-					c *= 0.5;
+
 				}
 				// In-scatter probability (Schneider, Nubis 2017): the thin skin and the creases between billows
 				// send less light toward the viewer than the dense cores, more so low in the cloud. This is what
 				// makes the cauliflower read; without it the shading stayed smooth (clay, cotton wool). Weaker
 				// looking into the sun (forward scattering lights the edges: silver lining).
 				const float Dp = saturate(Smp.Density);
-				const float DepthProb = 0.05 + pow(Dp, lerp(0.5, 2.0, saturate((Smp.Height - 0.3) / 0.55)));
-				const float VertProb = pow(lerp(0.1, 1.0, saturate((Smp.Height - 0.07) / 0.07)), 0.8);
-				S *= lerp(1.0, lerp(DepthProb * VertProb * 1.6, 1.0, saturate(CosT) * 0.6), Smp.Puff);
+				float DepthProb = 0.52 + 0.78 * sqrt(Dp);
+				float VertProb = lerp(0.54, 1.0, smoothstep(0.0, 0.36, Smp.Height));
+				S *= lerp(1.0, lerp(DepthProb * VertProb, 1.0, saturate(CosT) * 0.6), Smp.Puff);
 				// Sky light, dimmer low in the cloud and under thick cloud.
-				float UpOd = OpticalDepthAlong(P, float3(0, 0, 1), t, 1.0, UpSeg, 1);
-				// Side faces still see the horizon sky: the column above only takes away up to 75 %.
-				float3 Amb = SkyAmb * lerp(0.3, 1.0, Smp.Height) * lerp(0.25, 1.0, exp(-UpOd * 0.05));
-				// Shaded faces also see other clouds and the ground, not only the blue sky: half grey
-				Amb = lerp(Amb, dot(Amb, float3(0.2126, 0.7152, 0.0722)), 0.5);
+				float UpOd = ColumnOD;
+				[branch] if (FastStorm && !Thin)
+				{
+					if (t >= SkyUntil)
+					{
+						CachedSky = 0.55 * StormExtinction(P + float3(0,0,0.27)) + 1.45 * StormExtinction(P + float3(0,0,1.18));
+						SkyUntil = t + 0.16;
+					}
+					UpOd = CachedSky + 0.08 * Sigma;
+				}
+				else if (!Thin) UpOd = DiffuseOD;
+				// Diffuse sky and ground bounce. A gradual falloff keeps occluded
+				// faces readable when the direct light ray is already opaque.
+				float SkyVisibility = rcp(1.0 + UpOd * 0.055);
+				float3 Amb = SkyAmb * lerp(0.38, 1.0, Smp.Height) * lerp(0.26, 1.0, SkyVisibility);
+				Amb = lerp(Amb, dot(Amb, float3(0.2126, 0.7152, 0.0722)), 0.78);
+				// Soft reflected sunlight fills creases between bright turrets.
+				S += (0.021 / (1.0 + 0.046 * od)) * (1.0 - Smp.Dark) * lerp(0.4, 1.0, Smp.Height);
+				if (Smp.LayerKind == 4u || bNearFunnel)
+				{
+					// Narrow forward lobe in the sunlit skin. Deep cloud receives
+					// diffuse bounce from the sky, attenuated by precipitation.
+					float Shell = exp(-od * 0.85) * saturate(1.0 - Dp);
+					S += 0.11 * Shell * (NarrowPeak - PhaseOrders.x);
+					float Diffuse = exp(-0.035 * od) * (1.0 - Smp.Dark);
+					S += Diffuse * (0.0048 * (1.0 - SkyVisibility) + 0.0026 * saturate(Sigma * 0.06));
+					Amb *= lerp(0.84, 1.03, saturate(SkyVisibility + 0.3 * Shell));
+					Amb *= lerp(float3(0.78, 0.86, 1.02), float3(1.02, 1.01, 1.0), SkyVisibility);
+					Amb += SkyAmb * (0.055 * (1.0 - Smp.Dark) * (1.0 - Smp.Height));
+				}
+				// Approximate the tail of the scattering series with nearly isotropic
+				// light. Require surrounding condensate and account for absorption
+				// on both the solar and the sky path to keep deep cores dark.
+				float Trapped = (1.0 - SkyVisibility) * saturate(Sigma * 0.065);
+				float Escape = rcp(1.0 + 0.072 * od + 0.029 * UpOd);
+				S += Trapped * Escape * (0.009 * (1.0 - Smp.Dark));
+				Amb *= 1.0 - 0.19 * Trapped * (1.0 - Escape);
 				float3 Albedo = lerp(0.92, 0.55, Smp.Dark) * Smp.Tint;
 				float3 Lin = (SunE * S + Amb) * Albedo;
+				// Interior tint shares the extinction sample in AerosCloudDensity.
 				float Tr = exp(-Sigma * Step);
 				Scat += T * Lin * (1.0 - Tr);
 				DepthAcc += t * T * (1.0 - Tr);
@@ -264,14 +416,14 @@ void TraceCS(uint2 Id : SV_DispatchThreadID)
 			}
 			else if (!bInTornado)
 			{
-				Step = min(Step * 2.0, 1.0);   // empty air: longer strides (backed up on entry, see above)
+				Step = min(Step * (TraceScale >= 3 && NumStorms > 0u ? 3.3 : 2.0), 1.0);
 			}
 			// Land just inside the next tornado volume instead of striding over it
 			if (!bInTornado && t + Step > NextIn)
 			{
 				Step = max(NextIn - t + 0.02 * Jitter, 0.005);
 			}
-			LastEmptyStride = (Smp.Density <= 0.001 && !bInTornado) ? Step : 0.0;
+			LastEmptyStride = (!Occupied && !bInTornado) ? Step : 0.0;
 			t += Step;
 		}
 	}
@@ -316,7 +468,8 @@ void ShadowMapCS(uint2 Id : SV_DispatchThreadID)
 	[loop] for (int i = 0; i < 24; ++i)
 	{
 		float3 P = Ground + SunDir * ((float(i) + 0.5) * Step);
-		od += AerosCloudExtinction(AerosCloudDensity(P, 20.0, 1.0)) * Step;
+		od += AerosCloudExtinction(AerosCloudDensity(P, 20.0, 1.0, false)) * Step;
+		if (od > 8.0) break;
 	}
 	OutShadow[Id] = exp(-od);
 }
@@ -446,8 +599,8 @@ void TemporalCS(uint2 Id : SV_DispatchThreadID)
 	UpsampleCurrent(int2(Id), SceneKm, Cur, CurFront);
 	if (bFresh)
 	{
-		// The pixel's own sample, with a little of its neighbours: one jittered ray is noisy.
-		Cur = lerp(Cur, CurColor.Load(int3(HalfId, 0)), 0.7);
+		// The fresh ray already falls exactly on this pixel.
+		Cur = CurColor.Load(int3(HalfId, 0));
 		CurFront = lerp(CurFront, CurDepth.Load(int3(HalfId, 0)).x, 0.7);
 	}
 
@@ -521,7 +674,11 @@ void TemporalCS(uint2 Id : SV_DispatchThreadID)
 			// A fresh sample weighs TraceScale x the base weight (a pixel gets one every TraceScale^2 frames:
 			// longer memory, less grain, the sharp history carries the detail); between
 			// samples only motion and data changes pull towards the (softer) upsampled estimate.
-			float Boost = PixelMotion * 0.0025 + BlendBoost;
+			float Disagreement = saturate(abs(Cur.a - H.a) * 3.0);
+			float Boost = PixelMotion * 0.0025 + BlendBoost + Disagreement * saturate(PixelMotion * 0.13) * 0.19;
+			// A camera crossing the condensation boundary must not drag the
+			// old sky behind it, even when the projected motion is very small.
+			Boost += 0.32 * Disagreement * (1.0 - smoothstep(0.08, 0.85, FrontStable));
 			float w = bFresh ? clamp(NewWeight * float(TraceScale) + Boost, NewWeight, 0.6)
 			                 : clamp(Boost * 0.5, 0.0, 0.3);
 			w = max(w, Mask * (bFresh ? 0.4 : 0.1));   // more would show the half-res steps on the funnel's edge
@@ -574,8 +731,22 @@ void CompositeCS(uint2 Id : SV_DispatchThreadID)
 	float3 Dir = RayDirFromSvPos(float2(Pix) + 0.5);
 	float SceneKm = SceneDistKm(Pix, Dir);
 
-	// The accumulation is already full resolution.
-	float4 Cloud = CloudColor.Load(int3(Id, 0));
+	// Restore local contrast after temporal reprojection. Work on premultiplied
+	// radiance and transmittance together, outside the feedback loop. Limit
+	// the correction to the neighbourhood range to avoid bright sky halos.
+	int2 p = int2(Id);
+	float4 Cloud = CloudColor.Load(int3(p, 0));
+	if (Cloud.a < 0.999)
+	{
+		float4 L = CloudColor.Load(int3(max(p - int2(2, 0), 0), 0));
+		float4 R = CloudColor.Load(int3(min(p + int2(2, 0), FullSize - 1), 0));
+		float4 U = CloudColor.Load(int3(max(p - int2(0, 2), 0), 0));
+		float4 D = CloudColor.Load(int3(min(p + int2(0, 2), FullSize - 1), 0));
+		float4 Lo = min(Cloud, min(min(L, R), min(U, D)));
+		float4 Hi = max(Cloud, max(max(L, R), max(U, D)));
+		float4 Delta = Cloud - 0.25 * (L + R + U + D);
+		Cloud = clamp(Cloud + Delta * (0.46 - 0.32 * (Hi.a - Lo.a)), Lo, Hi);
+	}
 	float Front = CloudDepth.Load(int3(Id, 0)).x;
 	float FrontKm = min(Front, SceneKm);
 
@@ -590,15 +761,96 @@ void CompositeCS(uint2 Id : SV_DispatchThreadID)
 	float3 Out = Scene.rgb * Cloud.a + Cloud.rgb;
 
 	// Lightning: lit fresh every frame (never in the history), only where there is cloud.
-	float3 P = CameraKm + Dir * FrontKm;
+
 	float Glow = 0.0;
 	for (uint k = 0; k < NumFlashes; ++k)
 	{
-		Glow += FlashPosKm[k].w * exp(-length(P - FlashPosKm[k].xyz) / 2.5);
+		float3 ToFlash = FlashPosKm[k].xyz - CameraKm;
+		float Along = dot(Dir, ToFlash);
+		float Perp = length(ToFlash - Dir * max(Along, 0.0));
+		if (Along <= 0.0 || Along > SceneKm + 2.0 || Perp > 18.0) continue;
+		float DepthGap = abs(Along - FrontKm);
+		float Scatter = saturate((1.0 - Cloud.a) * 1.5) * exp(-0.15 * DepthGap);
+		float Halo = exp(-0.49 * Perp - 0.32 * DepthGap);
+		float Core = exp(-1.85 * Perp - 0.75 * DepthGap);
+		// Broader, softer secondary scattering in the illuminated deck.
+		// Keep the fast response out of temporal history, including forks.
+		float Diffusion = exp(-0.25 * Perp - 0.23 * DepthGap) * Scatter;
+		float Screen = smoothstep(0.0, 0.8, Along);
+		Glow += FlashPosKm[k].w * Screen * (lerp(0.59, 0.97, Scatter) * Halo + 1.32 * Core + 0.31 * Diffusion);
 	}
 	// Physical scale: 400 cd/m2 in-cloud flash luminance, capped at 1.5 in pre-exposed units so a
 	// night exposure does not whiten the sky (subtle by day, bright at night).
 	Out += float3(0.8, 0.85, 1.0) * Glow * min(400.0 * View.PreExposure, 1.5) * (1.0 - Cloud.a);
 
+	// Receiver-local smoke and valley haze. Avoid projecting onto sky or cockpit.
+	if (SceneKm > 0.035 && SceneKm < 32.0 && Dir.z < 0.12 && Cloud.a > 0.02)
+	{
+		float3 Receiver = CameraKm + Dir * SceneKm;
+		float2 UV = (Receiver.xy * 1e5 - DomainCm.xy) / DomainCm.zw + 0.5;
+		if (all(abs(UV - 0.5) < 0.5))
+		{
+			float4 Impact = ImpactMap.SampleLevel(DataSampler, UV, 0);
+			if (TrackRect.w > 0 && Dir.z < -0.01 && SceneKm < 11.0)
+			{
+				float2 LocalUV = (Receiver.xy - TrackRect.xy) / TrackRect.z + 0.5;
+				float Fade = 1.0 - smoothstep(0.42,0.5,max(abs(LocalUV.x-0.5),abs(LocalUV.y-0.5)));
+				float2 Tracks = TrackMap.SampleLevel(DataSampler,LocalUV,0).rg * Fade;
+				float Scar = Tracks.r;
+				float Water = smoothstep(0.01,0.38,Tracks.g) * Cloud.a;
+				Out = lerp(Out, float3(0.34,0.58,0.71) * max(0.04,dot(Out,float3(0.21,0.72,0.07))), Water);
+				Out *= 1.0 - Scar * Cloud.a * float3(0.32,0.57,0.63);
+			}
+			float Haze = (1.0 - exp(-SceneKm * (Impact.a * 0.68 + Impact.r * 0.36))) * Cloud.a;
+			float Luma = dot(Scene.rgb,float3(0.21,0.72,0.07));
+			Out *= 1.0 - 0.36 * Impact.b * Cloud.a;
+			Out = lerp(Out, max(0.025,Luma) * lerp(float3(1.3,1.42,1.5),float3(0.77,0.63,0.51),Impact.r),Haze);
+			Out += float3(1.0,0.22,0.03) * Impact.g * Cloud.a * min(2.0,View.PreExposure * 320.0);
+		}
+	}
+	// Optical arcs: obscured by foreground clouds and opaque geometry.
+	if (SceneKm > 50.0 && Dir.z > -0.02 && Cloud.a > 0.035)
+	{
+		float3 Sun = View.AtmosphereLightDirection[0].xyz;
+		float CosSun = clamp(dot(Dir,Sun),-1.0,1.0);
+		float Sky = Cloud.a * smoothstep(-0.02,0.05,Dir.z);
+		float Day = smoothstep(-0.04,0.09,Sun.z);
+		float3 Arc = 0.0;
+		// Short radial visibility integral inside the view, only toward a low sun.
+		if (CosSun > 0.74 && Day > 0.1 && Sun.z < 0.55)
+		{
+			float4 Projected = mul(float4(View.TranslatedWorldCameraOrigin + Sun * 1.e6,1),View.TranslatedWorldToClip);
+			if (Projected.w > 0.0)
+			{
+				float2 SunPix = (0.5 + float2(0.5,-0.5) * Projected.xy / Projected.w) * float2(FullSize);
+				float Open = 0;
+				[unroll] for (int k = 1; k <= 6; k++)
+				{
+					int2 Q = int2(lerp(float2(Id),SunPix,0.1 * k));
+					Open += CloudColor.Load(int3(clamp(Q,int2(0,0),FullSize-1),0)).a;
+				}
+				Arc += float3(1.0,0.83,0.58) * smoothstep(0.74,0.99,CosSun) * (Open/6.0)
+					* (1.0 - smoothstep(0.25,0.55,Sun.z)) * (0.12 + 0.36 * Optics.y);
+			}
+		}
+		if (CosSun < -0.54 && CosSun > -0.8 && Optics.x > 0.001)
+		{
+			float Angle = degrees(acos(-CosSun));
+			float3 A = (Angle - float3(42.2,41.25,40.5)) / 0.64;
+			float3 B = (Angle - float3(50.7,52.0,53.1)) / 0.9;
+			Arc = (exp(-A*A) + 0.26 * exp(-B*B)) * Day * sqrt(Optics.x) * Optics.z;
+		}
+		float3 Moon = View.AtmosphereLightDirection[1].xyz;
+		float Axis = Day > 0.01 ? CosSun : dot(Dir,Moon);
+		if (Axis > 0.86 && Axis < 0.99999)
+		{
+			float Angle = degrees(acos(clamp(Axis,-1.0,1.0)));
+			float3 Halo = (Angle - float3(21.75,22.15,22.55)) / 1.1;
+			float Veil = saturate((1.0 - Cloud.a) * 4.0);
+			Arc += Veil * (0.53 * exp(-Halo*Halo) + 0.12 * exp(-Angle * 0.23)
+				* (1.0 + cos(Angle * 2.0 + float3(0,2,4)))) * lerp(0.13,1.0,Day);
+		}
+		Out += Sky * Arc * max(0.01, dot(Scene.rgb,float3(0.21,0.72,0.07))) * 0.58;
+	}
 	OutSceneColor[Pix] = float4(Out, Scene.a);
 }

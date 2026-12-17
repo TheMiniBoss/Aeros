@@ -2,6 +2,7 @@
 
 #include "AerosCloudManager.h"
 #include "AerosWeatherSubsystem.h"
+#include "AerosTornado.h"
 #include "AerosWeatherSettings.h"
 #include "AerosWeatherModule.h"
 #include "Core/AerosSnapshot.h"
@@ -56,12 +57,18 @@ void UAerosCloudManager::EnsureTextures(int32 NX, int32 NY)
 	};
 	WeatherMap = Make(TEXT("AerosWeatherMap"));
 	SurfaceMap = Make(TEXT("AerosSurfaceMap"));
+	ImpactMap = Make(TEXT("AerosImpactMap"));
+	ImpactPixels.SetNumZeroed(NX * NY);
 	HazardMap = Make(TEXT("AerosHazardMap"));
 	ShapeMap = Make(TEXT("AerosCloudShapeMap"));
 	LayerMapA = Make(TEXT("AerosCloudLayerMapA"));
 	LayerMapB = Make(TEXT("AerosCloudLayerMapB"));
+	SpeciesMap = Make(TEXT("AerosCloudSpeciesMap"));
+	FallMap = Make(TEXT("AerosFallMap"));
 	LayerPixelsA.SetNumZeroed(NX * NY);
 	LayerPixelsB.SetNumZeroed(NX * NY);
+	SpeciesPixels.SetNumZeroed(NX * NY);
+	FallPixels.SetNumZeroed(NX * NY);
 	WeatherPixels.SetNumZeroed(NX * NY);
 	SurfacePixels.SetNumZeroed(NX * NY);
 	HazardPixels.SetNumZeroed(NX * NY);
@@ -103,6 +110,9 @@ void UAerosCloudManager::Tick(float DeltaTime)
 			MotionCmS = FVector(W.X, -W.Y, 0.0) * 100.0;                                        // Unreal: -Y = north
 		}
 		const float SimSeconds = Owner->IsPaused() ? 0.f : DeltaTime * FMath::Min(Owner->GetTimeScale(), MaxNoiseDriftTimeScale);
+		// Shared, periodic lift for tileable noise. Limit accelerated weather to
+		// prevent surface details crossing multiple pixels in a single frame.
+		LiftPhase = FMath::Fmod(LiftPhase + FMath::Min(SimSeconds, DeltaTime * 8.f) / 960.f, 1.f);
 		NoiseOffsetKm += FVector(MotionCmS.X, MotionCmS.Y, 0.0) * 1e-5 * SimSeconds;
 		NoiseOffsetKm.X = FMath::Fmod(NoiseOffsetKm.X, 10000.0);
 		NoiseOffsetKm.Y = FMath::Fmod(NoiseOffsetKm.Y, 10000.0);
@@ -114,6 +124,66 @@ void UAerosCloudManager::Tick(float DeltaTime)
 	}
 	UpdateParameterCollection(DeltaTime);
 	UpdateCloudVolume(DeltaTime);
+}
+
+float UAerosCloudManager::DisplayedDensity(const FVector& P) const
+{
+	if (!Owner || !CurVolumeData || VolumeWeight <= 0.f) return -1.f;
+	auto Sample = [&](int32 Index, const TArray<uint8>& Data)
+	{
+		const auto& D = VolumeDescs[Index ? CurVolume : 1 - CurVolume];
+		const FVector4 R = GetCloudVolumeRect(Index);
+		return FAerosCloudVolume::DensityAt(Data, D, P - FVector(R.X - D.Center.X, R.Y - D.Center.Y, 0.0));
+	};
+	const float Now = Sample(1, *CurVolumeData);
+	if (Now < 0.f || !PrevVolumeData || VolumeBlend >= 1.f) return Now;
+	const float Prev = Sample(0, *PrevVolumeData);
+	return Prev < 0.f ? Now : FMath::Lerp(Prev, Now, GetCloudVolumeBlend());
+}
+
+bool UAerosCloudManager::FindStormPoint(const FAerosStormData& S, const FVector& Preferred, float Fraction,
+	float AnvilKm, FVector& Out) const
+{
+	if (!Owner || !S.IsActive()) return false;
+	const auto Snap = Owner->GetSnapshot();
+	if (!Snap) return false;
+	const float Ground = FMath::Max(0.f, Owner->GetWeatherAtLocation(S.UpdraftLocation).Elevation);
+	const float Base = Ground + FMath::Clamp(S.LCL, 300.f, 3000.f);
+	const float Top = FMath::Min(15000.f, FMath::Max(Base + 1000.f, Ground + S.CloudTop));
+	if (Top <= Base + 500.f) return false;
+	FVector Wind = FAerosSnapshot::SimToWorldDir(Snap->Synoptic.Wind500.X, Snap->Synoptic.Wind500.Y).GetSafeNormal2D();
+	if (Wind.IsNearlyZero()) Wind = FVector::ForwardVector;
+	// Follow the same leaning column and bent outflow as FAerosCloudVolume.
+	// Keep probes within this parent's core, even where storm volumes overlap.
+	if (AnvilKm > 0.f && S.Anvil > 0.15f)
+	{
+		float Angle = 0.f, Turn = 0.f;
+		FAerosCloudVolume::AnvilBend(S.UpdraftLocation, Angle, Turn);
+		const FVector Outflow = Wind.RotateAngleAxis(-FMath::RadiansToDegrees(Angle + 0.1f * Turn), FVector::UpVector);
+		const FVector Head = S.UpdraftLocation + Wind * (25.0 * (Top - Base));
+		for (float Scale : {1.f, 0.72f, 0.45f})
+		{
+			FVector Point = Head + Outflow * (AnvilKm * Scale * 100000.0);
+			Point.Z = FMath::Min(15000.f, FMath::Max(Top, Ground + S.AnvilTop)) * 100.0 - 75000.0;
+			if (DisplayedDensity(Point) >= 0.54f) { Out = Point; return true; }
+		}
+	}
+	FVector Offset = Preferred - S.UpdraftLocation;
+	Offset.Z = 0.0;
+	const double Radius = FMath::Clamp(S.RadiusKm * 0.35, 2.0, 6.0) * (S.SupercellType == EAerosSupercellType::LowTopped ? 0.75 : 1.0);
+	Offset = Offset.GetClampedToMaxSize(Radius * 52000.0);
+	for (float Rise : {0.f, 240.f, 480.f})
+	{
+		const float H = FMath::Min(Top - 400.f, Base + FMath::Max(320.f, Fraction * (Top - Base)) + Rise);
+		FVector Axis = S.UpdraftLocation + Wind * (25.0 * (H - Base));
+		Axis.Z = H * 100.0;
+		for (double Scale : {1.0, 0.55, 0.0})
+		{
+			const FVector Point = Axis + Offset * Scale;
+			if (DisplayedDensity(Point) >= 0.62f) { Out = Point; return true; }
+		}
+	}
+	return false;
 }
 
 float UAerosCloudManager::DebugSampleVolume(const FVector& World, float AltKm) const
@@ -138,11 +208,15 @@ FVector4 UAerosCloudManager::GetCloudVolumeRect(int32 Index) const
 
 void UAerosCloudManager::UpdateCloudVolume(float DeltaTime)
 {
-	VolumeBlend = FMath::Min(VolumeBlend + DeltaTime, 1.f);
+	// Never overwrite the older grid while it still contributes to the image.
+	const float FadeDt = FMath::Clamp(DeltaTime, 0.f, 0.08f);
+	VolumeBlend = FMath::Min(VolumeBlend + FadeDt, 1.f);
+	if (VolumeWeight > 0.f) VolumeWeight = FMath::Min(VolumeWeight + FadeDt * 1.6f, 1.f);
+	if (VolumeBlend >= 1.f) PrevVolumeData.Reset();
 	VolumeTimer += DeltaTime;
 
 	// A finished build: upload into the older texture, which becomes the current one
-	if (bVolumeBuilding && VolumeTask.IsCompleted())
+	if (bVolumeBuilding && VolumeBlend >= 1.f && VolumeTask.IsCompleted())
 	{
 		bVolumeBuilding = false;
 		const int32 Target = 1 - CurVolume;
@@ -169,10 +243,11 @@ void UAerosCloudManager::UpdateCloudVolume(float DeltaTime)
 			});
 			VolumeDescs[Target] = Desc;
 			CurVolume = Target;
+			PrevVolumeData = MoveTemp(CurVolumeData);
 			CurVolumeData = Data;
-			// After a jump the previous grid is somewhere else: show the new one at once
+			// After a jump fade from the analytical field, never from a stale location.
 			VolumeBlend = VolumeWeight > 0.f ? 0.f : 1.f;
-			VolumeWeight = 1.f;
+			VolumeWeight = FMath::Max(VolumeWeight, 0.001f);
 			++VolumeSwaps;
 			LastSwapRealTime = FPlatformTime::Seconds();
 			UE_LOG(LogTemp, Verbose, TEXT("Aeros clouds: voxel grid swap %d (blend %s)"), VolumeSwaps, VolumeBlend > 0.5f ? TEXT("instant") : TEXT("1 s"));
@@ -197,7 +272,7 @@ void UAerosCloudManager::UpdateCloudVolume(float DeltaTime)
 		// Mean motion of the storms in and around the grid (weighted by intensity), else the steering wind
 		FVector Sum = FVector::ZeroVector;
 		double W = 0.0;
-		for (const FAerosStormData& S : Snap->Storms)
+		for (const FAerosStormData& S : Owner->DisplayedStorms())
 		{
 			if (FVector::Dist2D(S.UpdraftLocation, Center) > 7000000.0) continue;
 			const double K = 0.2 + S.Intensity;
@@ -236,6 +311,7 @@ void UAerosCloudManager::UpdateCloudVolume(float DeltaTime)
 				C.CloudBase = L(P.CloudBase, C.CloudBase);
 				C.CloudTop = L(P.CloudTop, C.CloudTop);
 				C.PrecipRate = L(P.PrecipRate, C.PrecipRate);
+				C.EvaporatedRate = L(P.EvaporatedRate, C.EvaporatedRate);
 			}
 		}
 		FAerosCloudVolume::Build(Copy, Desc, *Out);
@@ -270,6 +346,96 @@ void UAerosCloudManager::DumpVolumeSlices(const FString& Prefix) const
 	Save(TEXT("side"), D.NX, D.NZ, Side);
 }
 
+void UAerosCloudManager::UpdateTracks(const FAerosSnapshot& Snap)
+{
+	// Bounded trail history in world metres. Refresh the viewer's 20 km
+	// window only on a weather upload, never per vertex or per screen pixel.
+	constexpr int32 N = 256;
+	constexpr float Cell = 80.f;
+	if (!TrackMap)
+	{
+		TrackMap = UTexture2D::CreateTransient(N,N,PF_B8G8R8A8,TEXT("AerosTracks"));
+		TrackMap->SRGB = false;
+		TrackMap->Filter = TF_Bilinear;
+		TrackMap->AddressX = TrackMap->AddressY = TA_Clamp;
+		TrackMap->UpdateResource();
+	}
+	for (const AAerosTornado* T : Owner->GetActiveTornadoes())
+	{
+		if (!IsValid(T) || Owner->IsPaused()) continue;
+		const FVector P = T->GetActorLocation();
+		const auto* Ground = Snap.CellAtWorld(P);
+		if (!Ground || Ground->bWater) continue;
+		const float Force = FMath::Clamp((T->MaxWind * T->GetStrength() - 34.f) / 46.f, 0.f, 1.f);
+		if (Force <= 0.f) continue;
+		const FVector2D Pos(P.X * 0.01,P.Y * 0.01);
+		bool bCovered = false;
+		for (int32 K = Damage.Num()-1; K >= FMath::Max(0,Damage.Num()-32); --K)
+			if ((Damage[K].Center-Pos).SizeSquared() < 900.0 && Damage[K].Severity >= Force - 0.1f) { bCovered = true; break; }
+		if (!bCovered) Damage.Add(FScar{Pos,FMath::Clamp(T->CoreRadius * 1.75f,90.f,600.f),Force});
+	}
+	if (Damage.Num() > 4096) Damage.RemoveAt(0,512,EAllowShrinking::No);
+	const FVector V = Owner->GetViewerLocation();
+	const FVector2D Center(FMath::GridSnap(V.X*0.01,400.0), FMath::GridSnap(V.Y*0.01,400.0));
+	TrackRect = FVector4f(float(Center.X)*0.001f,float(Center.Y)*0.001f,N*Cell*0.001f,1.f);
+	TrackPixels.SetNumUninitialized(N*N);
+	FMemory::Memzero(TrackPixels.GetData(),N*N*sizeof(FColor));
+	for (const FScar& Mark : Damage)
+	{
+		const FVector2D Pixel = (Mark.Center-Center)/Cell + FVector2D(N/2,N/2);
+		const float R = Mark.Radius/Cell;
+		if (Pixel.X < -R || Pixel.Y < -R || Pixel.X > N+R || Pixel.Y > N+R) continue;
+		for (int32 J=FMath::Max(0,int32(Pixel.Y-R)); J<=FMath::Min(N-1,int32(Pixel.Y+R)); ++J)
+		for (int32 I=FMath::Max(0,int32(Pixel.X-R)); I<=FMath::Min(N-1,int32(Pixel.X+R)); ++I)
+		{
+			const float Dist = float((Pixel-FVector2D(I+0.5,J+0.5)).SizeSquared());
+			uint8& Red = TrackPixels[J*N+I].R;
+			Red = FMath::Max(Red,uint8(255.f * Mark.Severity * FMath::Clamp(1.f-Dist/(R*R),0.f,1.f)));
+		}
+	}
+	// Rasterise flowing runoff between neighbouring drainage centres. Width
+	// follows discharge, without changing the CPU water balance.
+	const double M = Snap.CellM;
+	const FVector2D Origin(Snap.DomainCenter.X*0.01 - Snap.NX*M*0.5,
+		Snap.DomainCenter.Y*0.01 + Snap.NY*M*0.5);
+	const double Limit = N*Cell*0.5 + M;
+	for (int32 J=0; J<Snap.NY; ++J)
+	{
+		const double Y = Origin.Y - (J+0.5)*M;
+		if (FMath::Abs(Y-Center.Y) > Limit) continue;
+		for (int32 I=0; I<Snap.NX; ++I)
+		{
+			const double X = Origin.X + (I+0.5)*M;
+			if (FMath::Abs(X-Center.X) > Limit) continue;
+			const auto& C = Snap.At(I,J);
+			if (C.bWater || C.Flood < 0.008f) continue;
+			const float Speed = FMath::Sqrt(C.FlowU*C.FlowU + C.FlowV*C.FlowV);
+			if (Speed < 0.08f) continue;
+			const int32 DI = FMath::Abs(C.FlowU) > 0.42f * Speed ? int32(FMath::Sign(C.FlowU)) : 0;
+			const int32 DJ = FMath::Abs(C.FlowV) > 0.42f * Speed ? int32(FMath::Sign(C.FlowV)) : 0;
+			const auto& Down = Snap.At(I+DI,J+DJ);
+			if (Down.Elev + Down.Flood > C.Elev + C.Flood) continue;
+			const FVector2D Start = (FVector2D(X,Y)-Center)/Cell + FVector2D(N/2,N/2);
+			const FVector2D Span = FVector2D(DI,-DJ) * (M/Cell);
+			const FVector2D Cross(-Span.Y,Span.X);
+			const int32 Steps = FMath::Clamp(FMath::CeilToInt(Span.Size()*1.5), 2, 1024);
+			const float Flow = FMath::Clamp(FMath::Sqrt(C.Flood*Speed),0.08f,1.f);
+			for (int32 S=0; S<=Steps; ++S)
+			{
+				const double T = double(S)/Steps;
+				const FVector2D P = Start + Span*T + Cross*(0.065*FMath::Sin(2.0*PI*T));
+				const int32 U=FMath::FloorToInt(P.X), RowIndex=FMath::FloorToInt(P.Y);
+				if (U>=0 && RowIndex>=0 && U<N && RowIndex<N)
+				{
+					uint8& G = TrackPixels[RowIndex*N+U].G;
+					G = FMath::Max(G,uint8(255.f*Flow));
+				}
+			}
+		}
+	}
+	Upload(TrackMap,TrackPixels,N,N);
+}
+
 void UAerosCloudManager::UpdateTextures()
 {
 	SCOPE_CYCLE_COUNTER(STAT_AerosCloudTextures);
@@ -279,6 +445,7 @@ void UAerosCloudManager::UpdateTextures()
 	if (!Prev || !Prev->IsValid() || Prev->NX != Cur->NX || Prev->NY != Cur->NY || Prev->DomainCenter != Cur->DomainCenter) Prev = Cur;
 
 	EnsureTextures(Cur->NX, Cur->NY);
+	UpdateTracks(*Cur);
 	const float A = Owner->GetSnapshotAlpha();
 	const int32 NX = Cur->NX, NY = Cur->NY;
 	auto Byte = [](float V) { return uint8(FMath::Clamp(V, 0.f, 1.f) * 255.f + 0.5f); };
@@ -295,16 +462,41 @@ void UAerosCloudManager::UpdateTextures()
 			// Base and top are heights above the ground in the simulation; the renderer wants them above
 			// sea level, so the clouds rise over hills and mountains (orographic) instead of sitting in them
 			const float Ground = FMath::Max(L(P.Elev, C.Elev), 0.f);
-			const float Base = Ground + L(P.CloudBase, C.CloudBase);
-			const float Top = Ground + L(P.CloudTop, C.CloudTop);
+			// A clear cell has no meaningful layer altitude. Fade its coverage
+			// at the occupied endpoint's height instead of lifting a new deck
+			// from zero or lowering a dissipating cloud through the terrain.
+			auto LayerAlpha = [A](float Old, float Now)
+			{
+				if (Old <= 0.001f && Now > 0.001f) return 1.f;
+				if (Now <= 0.001f && Old > 0.001f) return 0.f;
+				return A;
+			};
+			const float Low = LayerAlpha(P.CloudCover, C.CloudCover);
+			const float Mid = LayerAlpha(P.MidCover, C.MidCover);
+			const float High = LayerAlpha(P.HighCover, C.HighCover);
+			const float Base = Ground + FMath::Lerp(P.CloudBase, C.CloudBase, Low);
+			const float Top = Ground + FMath::Lerp(P.CloudTop, C.CloudTop, Low);
 			const float Rain = L(P.PrecipRate, C.PrecipRate);
 			WeatherPixels[Row + I] = FColor(Byte(Cover), Byte(Base / 5000.f), Byte(Top / 16000.f), Byte(FMath::Sqrt(Rain / 100.f)));
+			// Ground hail diameter (mm), humidity, terrain ASL and evaporated rain.
+			// These only shade distant shafts. Gameplay precipitation is unchanged.
+			FallPixels[Row + I] = FColor(Byte(L(P.Hail, C.Hail) / 60.f), Byte(L(P.RH, C.RH)),
+				Byte(Ground / 8000.f), Byte(FMath::Sqrt(FMath::Max(L(P.EvaporatedRate, C.EvaporatedRate), 0.f) / 16.f)));
 			// Middle and high layers, heights above sea level like the weather map
-			LayerPixelsA[Row + I] = FColor(Byte(L(P.MidCover, C.MidCover)), Byte((Ground + L(P.MidBase, C.MidBase)) / 10000.f),
-				Byte(L(P.MidForm, C.MidForm)), Byte(L(P.LowForm, C.LowForm)));
-			LayerPixelsB[Row + I] = FColor(Byte(L(P.HighCover, C.HighCover)), Byte((Ground + L(P.HighBase, C.HighBase)) / 16000.f),
-				Byte(L(P.HighForm, C.HighForm)), Byte((Ground + L(P.MidTop, C.MidTop)) / 10000.f));
+			LayerPixelsA[Row + I] = FColor(Byte(L(P.MidCover, C.MidCover)), Byte((Ground + FMath::Lerp(P.MidBase, C.MidBase, Mid)) / 10000.f),
+				Byte(FMath::Lerp(P.MidForm, C.MidForm, Mid)), Byte(FMath::Lerp(P.LowForm, C.LowForm, Low)));
+			LayerPixelsB[Row + I] = FColor(Byte(L(P.HighCover, C.HighCover)), Byte((Ground + FMath::Lerp(P.HighBase, C.HighBase, High)) / 16000.f),
+				Byte(FMath::Lerp(P.HighForm, C.HighForm, High)), Byte((Ground + FMath::Lerp(P.MidTop, C.MidTop, Mid)) / 10000.f));
+			SpeciesPixels[Row + I] = FColor(Byte(L(P.Lens, C.Lens)), Byte(L(P.Turrets, C.Turrets)),
+				Byte(L(P.Tufts, C.Tufts)), Byte(L(P.Hooks, C.Hooks)));
 			SurfacePixels[Row + I] = FColor(Byte(L(P.Wet, C.Wet)), Byte(L(P.Snow, C.Snow) / 50.f), Byte(L(P.HailCover, C.HailCover)), Byte((L(P.T, C.T) + 40.f) / 90.f));
+			// Local aerosol load, active fire, accumulated damage, low fog potential.
+			const float Valley = FMath::Clamp((Cur->At(I-1,J).Elev + Cur->At(I+1,J).Elev +
+				Cur->At(I,J-1).Elev + Cur->At(I,J+1).Elev - 4.f * Ground) / 300.f, 0.f, 1.f);
+			const float Fog = Valley * FMath::Clamp((C.RH - 0.88f) * 10.f, 0.f, 1.f)
+				* FMath::Clamp(1.f - (C.Us*C.Us + C.Vs*C.Vs) / 49.f, 0.f, 1.f);
+			ImpactPixels[Row + I] = FColor(Byte(L(P.Smoke,C.Smoke) / 4.f), Byte(L(P.Fire,C.Fire)),
+				Byte(FMath::Max(C.Slide,C.Burn)), Byte(Fog));
 			HazardPixels[Row + I] = FColor(Byte(FMath::Sqrt(L(P.Flood, C.Flood) / 5.f)), Byte(L(P.Dust, C.Dust) / 50.f),
 				Byte(FMath::Sqrt(L(P.AshDepth, C.AshDepth) / 100.f)), Byte(0.5f + L(P.Eta, C.Eta) / 10.f));
 		}
@@ -312,7 +504,10 @@ void UAerosCloudManager::UpdateTextures()
 	Upload(WeatherMap, WeatherPixels, NX, NY);
 	Upload(LayerMapA, LayerPixelsA, NX, NY);
 	Upload(LayerMapB, LayerPixelsB, NX, NY);
+	Upload(SpeciesMap, SpeciesPixels, NX, NY);
+	Upload(FallMap, FallPixels, NX, NY);
 	Upload(SurfaceMap, SurfacePixels, NX, NY);
+	Upload(ImpactMap, ImpactPixels, NX, NY);
 	Upload(HazardMap, HazardPixels, NX, NY);
 
 	// Shape map: rebuilt when a new snapshot arrived (anvil splatting costs), then crossfaded from the
@@ -465,7 +660,8 @@ void UAerosCloudManager::UpdateParameterCollection(float DeltaTime)
 	const bool bHail = S.PrecipitationType == EAerosPrecipType::Hail;
 	const float Intensity = FMath::Clamp(FMath::Sqrt(S.PrecipitationRate / 50.f), 0.f, 1.f);
 
-	MPC->SetScalarParameterValue(TEXT("AerosWetness"), S.Wetness);
+	const float Puddles = FMath::Clamp(S.FloodDepth * 100.f, 0.f, 1.f);
+	MPC->SetScalarParameterValue(TEXT("AerosWetness"), FMath::Max(S.Wetness, Puddles));
 	MPC->SetScalarParameterValue(TEXT("AerosSnowDepth"), S.SnowDepth);
 	MPC->SetScalarParameterValue(TEXT("AerosHailCover"), S.HailCover);
 	MPC->SetScalarParameterValue(TEXT("AerosRainIntensity"), bSnow ? 0.f : Intensity);

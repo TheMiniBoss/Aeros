@@ -10,7 +10,7 @@
 //   - Intra-cloud: mostly a glow inside the cloud; sometimes a horizontal "anvil crawler" that
 //     spreads slowly under the cloud base.
 // The channel is a fractal path (midpoint displacement) with recursive branches. Brightness,
-// width and light follow the peak current. Thunder arrives after distance / 343 m/s.
+// width and light follow the peak current. Thunder travels from the frozen channel.
 
 #pragma once
 
@@ -91,7 +91,19 @@ private:
 	TObjectPtr<UMaterialInstanceDynamic> BoltMID;
 
 	float Age = 0.f;
+	float PreviousAge = 0.f;
+	FVector CloudLightPos = FVector::ZeroVector;
+	int32 ParentId = -1;
+	FVector ParentOrigin = FVector::ZeroVector;
+	FVector InitialStart = FVector::ZeroVector, InitialEnd = FVector::ZeroVector;
+	bool bHasChannel = false;
+	TWeakObjectPtr<class UNiagaraComponent> ChannelFX;
 	float Peak = 0.f;
+	TArray<FVector> AcousticPath;
+	TSharedPtr<struct FAerosThunderJob> ThunderJob;
+	FVector ThunderSource = FVector::ZeroVector;
+	float ThunderCurrent = 0.f;
+	uint32 ThunderSeed = 0;
 	float ThunderDelay = -1.f;
 	float ThunderVolume = 1.f;
 	bool bThunderPlayed = true;

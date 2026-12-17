@@ -26,6 +26,7 @@ class UAerosWeatherSubsystem;
 class UTexture2D;
 class UMaterialParameterCollection;
 class UVolumeTexture;
+struct FAerosStormData;
 
 UCLASS()
 class AEROSWEATHER_API UAerosCloudManager : public UObject
@@ -43,7 +44,13 @@ public:
 	 *  form (0 Cs .. 0.5 Ci .. 1 Cc), mid top (/10 km ASL). */
 	UTexture2D* GetLayerMapA() const { return LayerMapA; }
 	UTexture2D* GetLayerMapB() const { return LayerMapB; }
+	UTexture2D* GetSpeciesMap() const { return SpeciesMap; }
+	UTexture2D* GetFallMap() const { return FallMap; }
 	UTexture2D* GetSurfaceMap() const { return SurfaceMap; }
+	UTexture2D* GetImpactMap() const { return ImpactMap; }
+	UTexture2D* GetTrackMap() const { return TrackMap; }
+	FVector4f GetTrackRect() const { return TrackRect; }
+	void ResetTracks() { Damage.Reset(); TrackRect = FVector4f(0,0,0,0); }
 	/** RGBA8: R flood depth (sqrt, 0-5 m), G dust (0-50 g/m2), B ash on ground (sqrt, 0-100 mm), A sea anomaly (-5..5 m). */
 	UTexture2D* GetHazardMap() const { return HazardMap; }
 	/** RGBA8: R anvil cover, G updraft (0-30 m/s), B gust front / shelf cloud, A convective activity. */
@@ -61,20 +68,24 @@ public:
 	/** Mean storm motion (cm/s, Unreal XY) stored with the current voxel grid. */
 	FVector GetCloudMotionCmS() const { return VolumeDescs[CurVolume].MotionCmS; }
 	/** 0 = previous grid, 1 = current grid (ramps over 1 s after each upload). */
-	float GetCloudVolumeBlend() const { return VolumeBlend; }
+	float GetCloudVolumeBlend() const { return FMath::SmoothStep(0.f, 1.f, VolumeBlend); }
 	/** Number of times a new voxel grid replaced the current one (tests time their pictures on it). */
 	int32 GetCloudVolumeSwaps() const { return VolumeSwaps; }
 	/** Debug: density of the current 3D cloud grid at a world point (CPU copy, nearest voxel), -1 if none. */
 	float DebugSampleVolume(const FVector& World, float AltKm) const;
+	/** Advection and cross-fade match the two volumes used by the cloud shader. */
+	float DisplayedDensity(const FVector& P) const;
+	bool FindStormPoint(const FAerosStormData& Storm, const FVector& Preferred, float Fraction, float AnvilKm, FVector& Out) const;
 	/** Real seconds since the voxel grid was last swapped for a new build (debug overlay), -1 before any. */
 	float GetSecondsSinceVolumeSwap() const { return LastSwapRealTime < 0.0 ? -1.f : float(FPlatformTime::Seconds() - LastSwapRealTime); }
 	/** 0 after a jump of more than 40 km until the grid at the new place is uploaded, else 1. */
-	float GetCloudVolumeWeight() const { return VolumeWeight; }
+	float GetCloudVolumeWeight() const { return FMath::SmoothStep(0.f, 1.f, VolumeWeight); }
 	/** Debug: grid slices as PNGs (horizontal at 2 km and 10 km, vertical west-east through the centre). */
 	void DumpVolumeSlices(const FString& Prefix) const;
 
 	/** Cloud drift (km, Unreal XY) accumulated from the mid-level wind: offsets the 3D cloud noise. */
 	FVector GetCloudNoiseOffsetKm() const { return NoiseOffsetKm; }
+	float GetCloudLiftPhase() const { return LiftPhase; }
 
 	/** Current lightning flash brightness at the viewer (0-1). */
 	float GetLightningFlash() const { return Flash; }
@@ -113,12 +124,24 @@ private:
 	UPROPERTY(Transient) TObjectPtr<UAerosWeatherSubsystem> Owner;
 	UPROPERTY(Transient) TObjectPtr<UTexture2D> WeatherMap;
 	UPROPERTY(Transient) TObjectPtr<UTexture2D> SurfaceMap;
+	UPROPERTY(Transient) TObjectPtr<UTexture2D> ImpactMap;
+	TArray<FColor> ImpactPixels;
+	UPROPERTY(Transient) TObjectPtr<UTexture2D> TrackMap;
+	FVector4f TrackRect = FVector4f(0,0,0,0);
+	struct FScar { FVector2D Center; float Radius; float Severity; };
+	TArray<FScar> Damage;
+	TArray<FColor> TrackPixels;
+	void UpdateTracks(const FAerosSnapshot& Snap);
 	UPROPERTY(Transient) TObjectPtr<UTexture2D> HazardMap;
 	UPROPERTY(Transient) TObjectPtr<UTexture2D> ShapeMap;
 	UPROPERTY(Transient) TObjectPtr<UTexture2D> LayerMapA;
 	UPROPERTY(Transient) TObjectPtr<UTexture2D> LayerMapB;
+	UPROPERTY(Transient) TObjectPtr<UTexture2D> SpeciesMap;
+	UPROPERTY(Transient) TObjectPtr<UTexture2D> FallMap;
 	TArray<FColor> LayerPixelsA;
 	TArray<FColor> LayerPixelsB;
+	TArray<FColor> SpeciesPixels;
+	TArray<FColor> FallPixels;
 	UPROPERTY(Transient) TObjectPtr<UVolumeTexture> CloudVolumes[2];
 	UPROPERTY(Transient) TObjectPtr<UMaterialParameterCollection> Collection;
 
@@ -132,6 +155,7 @@ private:
 	uint64 ShapeGeneration = MAX_uint64;
 	float ShapeTimer = 0.f;
 	FVector NoiseOffsetKm = FVector::ZeroVector;
+	float LiftPhase = 0.f;
 
 	// Voxel grid: one build at a time on a worker task, uploaded into the older texture
 	FAerosCloudVolumeDesc VolumeDescs[2];
@@ -146,6 +170,7 @@ private:
 	FAerosCloudVolumeDesc BuildingDesc;
 	TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe> BuildingData;
 	TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe> CurVolumeData; // CPU copy of the current grid (debug slices)
+	TSharedPtr<TArray<uint8>, ESPMode::ThreadSafe> PrevVolumeData;
 	UE::Tasks::FTask VolumeTask;
 	int32 TexW = 0, TexH = 0;
 	float Timer = 0.f;

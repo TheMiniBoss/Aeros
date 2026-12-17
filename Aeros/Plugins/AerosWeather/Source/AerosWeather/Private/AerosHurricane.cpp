@@ -11,6 +11,7 @@
 AAerosHurricane::AAerosHurricane()
 {
 	PrimaryActorTick.bCanEverTick = true;
+	PrimaryActorTick.TickGroup = TG_PostUpdateWork;
 	bReplicates = true;
 	bAlwaysRelevant = true;
 	SetReplicatingMovement(false);
@@ -69,11 +70,11 @@ void AAerosHurricane::OnRep_Cyclone()
 void AAerosHurricane::Tick(float DeltaSeconds)
 {
 	Super::Tick(DeltaSeconds);
-	float TimeScale = 60.f;
 	const UAerosWeatherSubsystem* Sub = UAerosWeatherSubsystem::Get(this);
-	if (Sub) TimeScale = Sub->GetTimeScale();
-	Smoothed += CycloneData.Velocity * 100.0 * DeltaSeconds * TimeScale;
-	Smoothed = FMath::VInterpTo(Smoothed, CycloneData.Location, DeltaSeconds, 0.5f);
+	if (Sub && Sub->IsPaused()) return;
+	const auto* Shown = Sub ? Sub->DisplayedCyclones().FindByPredicate(
+		[this](const FAerosCycloneData& C) { return C.Id == CycloneData.Id; }) : nullptr;
+	Smoothed = Shown ? Shown->Location : FMath::Lerp(Smoothed, CycloneData.Location, 1.0 - FMath::Exp(-5.0 * DeltaSeconds));
 	SetActorLocation(Smoothed);
 
 	// Wind roar grows as the viewer gets close to the eyewall

@@ -1,6 +1,7 @@
 // Copyright Aeros. All Rights Reserved.
 
 #include "AerosWeatherController.h"
+#include "Components/WindDirectionalSourceComponent.h"
 #include "AerosWeatherSubsystem.h"
 #include "AerosCloudManager.h"
 #include "AerosTornado.h"
@@ -95,13 +96,23 @@ void AAerosWeatherController::UpdateCustomClouds(UAerosWeatherSubsystem* Sub, fl
 	FAerosCloudRenderParams P;
 	auto Res = [](UTexture* T) { return T ? T->GetResource() : nullptr; };
 	P.WeatherMap = Res(Sub->GetWeatherMapTexture());
+	P.bFastWeather = !Sub->IsPaused() && Sub->GetTimeScale() >= 30.f;
+	P.WeatherRate = Sub->IsPaused() ? 0.f : Sub->GetTimeScale();
+	const auto Eye = Sub->GetWeatherAtLocation(Sub->GetViewerLocation());
+	P.Optics = FVector4f(FMath::Clamp(Eye.PrecipitationRate / 5.f, 0.f, 1.f), Eye.RelativeHumidity,
+		FMath::Clamp(Eye.Visibility / 18000.f, 0.f, 1.f), Eye.Wetness);
 	const FVector4 D = Sub->GetDomainRect();
 	P.DomainCm = FVector4f(float(D.X), float(D.Y), float(D.Z), float(D.W));
 	if (UAerosCloudManager* Clouds = Sub->GetCloudManager())
 	{
 		P.ShapeMap = Res(Clouds->GetCloudShapeMap());
+		P.ImpactMap = Res(Clouds->GetImpactMap());
+		P.TrackMap = Res(Clouds->GetTrackMap());
+		P.TrackRect = Clouds->GetTrackRect();
 		P.LayerMapA = Res(Clouds->GetLayerMapA());
 		P.LayerMapB = Res(Clouds->GetLayerMapB());
+		P.SpeciesMap = Res(Clouds->GetSpeciesMap());
+		P.FallMap = Res(Clouds->GetFallMap());
 		if (FAerosSnapshotPtr WindSnap = Sub->GetSnapshot())
 		{
 			const FVector W = FAerosSnapshot::SimToWorldDir(WindSnap->Synoptic.Wind500.X, WindSnap->Synoptic.Wind500.Y).GetSafeNormal2D();
@@ -116,6 +127,7 @@ void AAerosWeatherController::UpdateCustomClouds(UAerosWeatherSubsystem* Sub, fl
 		P.VolumeBlend = Clouds->GetCloudVolumeBlend();
 		P.VolumeWeight = Clouds->GetCloudVolumeWeight();
 		P.NoiseOffsetKm = FVector3f(Clouds->GetCloudNoiseOffsetKm());
+		P.LiftPhase = Clouds->GetCloudLiftPhase();
 		// Drift of the noise / cumulus field per real second, from its change this frame (the offset
 		// wraps every 10000 km: ignore a jump)
 		const FVector Off = Clouds->GetCloudNoiseOffsetKm();
@@ -203,27 +215,76 @@ void AAerosWeatherController::GatherCloudTornadoes(UAerosWeatherSubsystem* Sub, 
 		if (T && !bIn && OldFade >= 1.f) UE_LOG(LogTemp, Verbose, TEXT("Aeros clouds: tornado %s starts fading out"), *T->GetName());
 		if (!T || (!bIn && It.Value() <= 0.f))
 		{
+			FunnelAttachments.Remove(It.Key());
+			TornadoBaseLogged.Remove(It.Key());
 			UE_LOG(LogTemp, Verbose, TEXT("Aeros clouds: tornado %s left the rendered set"), T ? *T->GetName() : TEXT("(destroyed)"));
 			It.RemoveCurrent();
 			continue;
 		}
 		if (P.Tornadoes.Num() >= 4) continue;   // a 5th fading one waits: at most 4 drawn
 
-		// Cloud base: the storm's LCL, as the voxel grid draws it (FAerosCloudVolume: clamped to 0.3-3 km) -
-		// the parent storm, else the nearest one within 30 km, else the local LCL
-		float BaseM = Sub->GetWeatherAtLocation(T->GetActorLocation()).LCL;
-		if (FAerosSnapshotPtr Snap = Sub->GetSnapshot())
+		const FVector Foot = T->GetActorLocation();
+		const double FootZ = FMath::Max(Foot.Z, double(Sub->GetSimulationSettings().SeaLevelZ));
+		float BaseM = Sub->GetWeatherAtLocation(Foot).LCL;
+		const FAerosStormData* Parent = Sub->DisplayedStorm(T->GetParentStormId());
+		FVector Join = Foot;
+		bool bAttached = false;
+		if (Parent && Parent->IsActive())
 		{
-			double BestD = 3000000.0;
-			for (const FAerosStormData& S : Snap->Storms)
+			const FVector Wall = AAerosTornado::AnchorFor(*Parent, T->TrackVelocity, Sub->GetSimulationSettings().LatitudeDeg < 0.f ? -1.f : 1.f) + T->OrbitOffset() * 0.74;
+			UAerosCloudManager* Clouds = Sub->GetCloudManager();
+			FVector Point;
+			const bool bDense = Clouds && Clouds->FindStormPoint(*Parent, Wall, 0.f, 0.f, Point);
+			if (!bDense && ForcedBaseM <= 0.f && !FunnelAttachments.Contains(T))
 			{
-				const double DS = FVector::Dist2D(S.UpdraftLocation, T->GetActorLocation());
-				if (S.Id == T->GetParentStormId()) { BaseM = S.LCL; break; }
-				if (DS < BestD) { BestD = DS; BaseM = S.LCL; }
+				// Start at the first valid voxel. Never interpolate in from
+				// a provisional location while a new grid is being loaded.
+				It.Value() = 0.f;
+				continue;
+			}
+			const FVector Offset = (bDense ? Point : Wall) - Parent->UpdraftLocation;
+			FVector& Local = FunnelAttachments.FindOrAdd(T, Offset);
+			if (bDense && !Sub->IsPaused())
+			{
+				const double Dt = double(DeltaSeconds);
+				const FVector Correction = (Offset - Local) * (1.0 - FMath::Exp(-5.0 * Dt));
+				Local += Correction.GetClampedToMaxSize(3500.0 * Dt);
+			}
+			Join = Parent->UpdraftLocation + Local;
+			BaseM = float((Join.Z - FootZ) * 0.01);
+			bAttached = ForcedBaseM <= 0.f;
+		}
+		// During a grid swap or after the parent dies do not draw an isolated
+		// funnel. This only gates linked visuals, never the physical hazard.
+		if (T->GetParentStormId() >= 0 && ForcedBaseM <= 0.f)
+		{
+			const bool bSupported = bAttached && BaseM >= 120.f && BaseM <= 4500.f &&
+				Sub->GetCloudManager() && Sub->GetCloudManager()->DisplayedDensity(Join) >= 0.38f;
+			if (!bSupported)
+			{
+				FunnelAttachments.Remove(T);
+				It.Value() = 0.f;
+				continue;
 			}
 		}
 		if (ForcedBaseM > 0.f) BaseM = ForcedBaseM;
-		FAerosCloudTornado D = T->MakeRenderDescriptor(FMath::Clamp(BaseM, 300.f, 3000.f), K);
+		FAerosCloudTornado D = T->MakeRenderDescriptor(FMath::Clamp(BaseM, 120.f, 4500.f), K);
+		if (bAttached)
+		{
+			const FVector2f Target(float((Join.X - Foot.X) * 1.e-5), float((Join.Y - Foot.Y) * 1.e-5));
+			const FVector2f Shift = Target - D.TopKm;
+			// Shift the upper control point with the endpoint, preserving
+			// the tangent where the funnel meets the rotating wall.
+			D.AxisKm.Z += Shift.X;
+			D.AxisKm.W += Shift.Y;
+			D.TopKm = Target;
+			static const bool bTraceAnchors = FParse::Param(FCommandLine::Get(), TEXT("AerosTraceAnchors"));
+			if (bTraceAnchors && FVector::Dist2D(Foot, Viewer) < 800000.0 && Sub->GetCloudManager())
+			{
+				UE_LOG(LogTemp, Display, TEXT("Aeros attach tornado id=%d t=%.4f foot=%.1f,%.1f top=%.1f,%.1f rho=%.3f"),
+					Parent->Id, GetWorld()->GetTimeSeconds(), Foot.X, Foot.Y, Join.X, Join.Y, Sub->GetCloudManager()->DisplayedDensity(Join));
+			}
+		}
 		if (ForcedVmax > 0.f && T->MaxWind > 0.f) D.VmaxMs *= ForcedVmax / T->MaxWind;
 		if (ForcedCoreM > 0.f && T->CoreRadius > 0.f) D.CoreRadiusM *= ForcedCoreM / T->CoreRadius;
 		if (ForcedSubs >= 0) D.NumSubVortices = FMath::Min(ForcedSubs, 6);
@@ -393,12 +454,41 @@ void AAerosWeatherController::Tick(float DeltaSeconds)
 
 	const FAerosWeatherSample Local = Sub->GetWeatherAtLocation(Sub->GetViewerLocation());
 
+	if (bDriveFoliageWind && GetNetMode() != NM_DedicatedServer)
+	{
+		FoliageFlow = FMath::VInterpTo(FoliageFlow, FVector(Local.Wind.X, Local.Wind.Y, 0), DeltaSeconds, 2.8f);
+		FoliageTimer -= DeltaSeconds;
+		if (FoliageTimer <= 0.f)
+		{
+			FoliageTimer = 0.15f;
+			if (!FoliageWind)
+			{
+				FoliageWind = NewObject<UWindDirectionalSourceComponent>(this);
+				FoliageWind->SetupAttachment(RootComponent);
+				FoliageWind->RegisterComponent();
+			}
+			const float Gust = FMath::Clamp(float(FoliageFlow.Size()) / 30.f, 0.f, 1.f);
+			FoliageWind->SetWorldRotation(FoliageFlow.Rotation());
+			FoliageWind->SetStrength(Gust);
+			FoliageWind->SetSpeed(0.9f * Gust);
+			FoliageWind->SetMaximumGustAmount(0.45f * Gust);
+		}
+	}
+	else if (FoliageWind)
+	{
+		FoliageWind->DestroyComponent();
+		FoliageWind = nullptr;
+	}
+
 	// Fog: visibility (fog, precipitation) + humidity haze
 	if (bDriveFog && HeightFog && HeightFog->GetComponent())
 	{
 		const float Thick = FMath::Clamp(1.f - Local.Visibility / 20000.f, 0.f, 1.f);
 		const float Haze = FMath::Clamp((Local.RelativeHumidity - 0.6f) / 0.4f, 0.f, 1.f) * 0.5f;
-		const float Target = BaseFogDensity * (1.f + Haze + 25.f * Thick * Thick);
+		const float Spray = FMath::Clamp(Local.PrecipitationRate / 45.f, 0.f, 1.f)
+			* FMath::Clamp((float(Local.Wind.Size2D()) - 6.f) / 18.f, 0.f, 1.f)
+			* (Local.PrecipitationType == EAerosPrecipType::Rain ? 1.f : 0.f);
+		const float Target = BaseFogDensity * (1.f + Haze + 25.f * Thick * Thick + 3.f * Spray);
 		SmoothedFog = FMath::FInterpTo(SmoothedFog > 0.f ? SmoothedFog : Target, Target, DeltaSeconds, 0.5f);
 		HeightFog->GetComponent()->SetFogDensity(SmoothedFog);
 

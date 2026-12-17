@@ -45,6 +45,7 @@ struct FAerosCloudTornado
 	float RopeOut = 0.f;                          // 0-1
 	float SpinPhase = 0.f;                        // radians, wrapped (sign = rotation sense)
 	int32 NumSubVortices = 0;
+	FVector3f Profile = FVector3f(0.32f, 0.86f, 1.75f); // foot, waist, upper funnel in core radii
 	float SubPhase = 0.f;
 	FVector3f DustTint = FVector3f(0.45f, 0.38f, 0.3f);
 	float Fade = 1.f;                             // 0-1, fades in / out of the rendered set
@@ -57,9 +58,14 @@ struct FAerosCloudTornado
 struct FAerosCloudRenderParams
 {
 	FTextureResource* WeatherMap = nullptr;   // RGBA: cover, base / 5 km, top / 16 km, rain
+	FTextureResource* ImpactMap = nullptr;
+	FTextureResource* TrackMap = nullptr;
+	FVector4f TrackRect = FVector4f(0,0,0,0);
 	FTextureResource* ShapeMap = nullptr;     // RGBA: anvil cover, updraft, gust, convection
 	FTextureResource* LayerMapA = nullptr;    // RGBA: mid cover, mid base / 10 km, mid form (As 0 .. Ac 1), low form (St 0 .. Sc 0.5 .. Cu 1)
 	FTextureResource* LayerMapB = nullptr;    // RGBA: high cover, high base / 16 km, high form (Cs 0 .. Ci 0.5 .. Cc 1), mid top / 10 km
+	FTextureResource* SpeciesMap = nullptr; // RGBA: lenses, turrets, tufts, hooks
+	FTextureResource* FallMap = nullptr; // RGBA: hail, humidity, terrain, sqrt(evaporated mm/h / 16)
 	FVector2f HighWindDir = FVector2f(1.f, 0.f);   // world xy, unit: cirrus streaks along the upper wind
 	FTextureResource* VolumePrev = nullptr;   // RG8 voxel grids (R density, G darkness / rain)
 	FTextureResource* VolumeCur = nullptr;
@@ -69,6 +75,7 @@ struct FAerosCloudRenderParams
 	float VolumeBlend = 1.f;
 	float VolumeWeight = 0.f;
 	FVector3f NoiseOffsetKm = FVector3f::ZeroVector;
+	float LiftPhase = 0.f;
 	FVector3f MotionKmS = FVector3f::ZeroVector;   // mean storm motion per real second (reprojection)
 	FVector3f DriftKmS = FVector3f::ZeroVector;    // drift of the cumulus field / noise per real second (reprojection)
 	TArray<FAerosCloudFlash, TInlineAllocator<8>> Flashes;
@@ -76,6 +83,9 @@ struct FAerosCloudRenderParams
 	// the rect moves; the sun's light function M_AerosCloudShadow reads it over the same rect.
 	TArray<FAerosCloudTornado, TInlineAllocator<4>> Tornadoes;   // at most 4, nearest to the viewer
 	TArray<FAerosCloudStorm, TInlineAllocator<4>> Storms;        // rotating storms, at most 4, nearest to the viewer
+	bool bFastWeather = false;
+	float WeatherRate = 1.f;
+	FVector4f Optics = FVector4f(0,0,0,0);
 	FTextureRenderTargetResource* ShadowTarget = nullptr;
 	FVector4f ShadowRectCm = FVector4f(0.f, 0.f, 10000000.f, 10000000.f);   // xy centre, zw size (cm)
 };

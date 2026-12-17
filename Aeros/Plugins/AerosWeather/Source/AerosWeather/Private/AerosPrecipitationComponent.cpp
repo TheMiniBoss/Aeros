@@ -1,6 +1,7 @@
 // Copyright Aeros. All Rights Reserved.
 
 #include "AerosPrecipitationComponent.h"
+#include "AerosWeatherModule.h"
 #include "AerosWeatherSubsystem.h"
 #include "AerosWeatherSettings.h"
 #include "Core/AerosPhysics.h"
@@ -13,6 +14,7 @@
 #include "Engine/StaticMesh.h"
 #include "Engine/World.h"
 #include "Sound/SoundBase.h"
+#include "AerosWeatherAudio.h"
 #include "UObject/ConstructorHelpers.h"
 
 DECLARE_CYCLE_STAT(TEXT("Aeros Precipitation"), STAT_AerosPrecip, STATGROUP_Aeros);
@@ -98,6 +100,11 @@ void UAerosPrecipitationComponent::BeginPlay()
 		AirborneMID = FallbackAirborne->CreateDynamicMaterialInstance(0);
 	}
 	if (USoundBase* Snd = Settings->RainLoopSound.LoadSynchronous()) RainAudio->SetSound(Snd);
+	else if (Settings->bProceduralWeatherAudio && GetWorld()->AllowAudioPlayback())
+	{
+		bSynthRain = true;
+		RainAudio->SetSound(Aeros::WeatherAudio::Wave(INDEFINITELY_LOOPING_DURATION));
+	}
 
 	if (!bNiagara && Settings->bUseFallbackVisuals)
 	{
@@ -120,6 +127,7 @@ void UAerosPrecipitationComponent::BeginPlay()
 
 void UAerosPrecipitationComponent::EndPlay(const EEndPlayReason::Type Reason)
 {
+	if (RainAudio) RainAudio->Stop();
 	Super::EndPlay(Reason);
 }
 
@@ -129,7 +137,12 @@ void UAerosPrecipitationComponent::TickComponent(float DeltaTime, ELevelTick Tic
 	SCOPE_CYCLE_COUNTER(STAT_AerosPrecip);
 
 	const UAerosWeatherSubsystem* Sub = UAerosWeatherSubsystem::Get(this);
-	if (!Sub || !Sub->IsSimulationRunning()) return;
+	if (!Sub || !Sub->IsSimulationRunning())
+	{
+		if (RainAudio && RainAudio->IsPlaying()) RainAudio->Stop();
+		RainVolume = 0.f;
+		return;
+	}
 	Local = Sub->GetWeatherAtLocation(GetComponentLocation());
 
 	GroundTimer -= DeltaTime;
@@ -144,7 +157,14 @@ void UAerosPrecipitationComponent::TickComponent(float DeltaTime, ELevelTick Tic
 	if (RainAudio->Sound)
 	{
 		const bool bRainy = Local.PrecipitationType == EAerosPrecipType::Rain || Local.PrecipitationType == EAerosPrecipType::FreezingRain || Local.PrecipitationType == EAerosPrecipType::Hail;
-		const float Vol = bRainy ? Intensity : 0.f;
+		RainVolume = FMath::FInterpTo(RainVolume, bRainy ? Intensity : 0.f, DeltaTime, 3.f);
+		const float Vol = RainVolume;
+		if (bSynthRain && Vol > 0.01f)
+		{
+			Aeros::WeatherAudio::StreamRain(*CastChecked<USoundWaveProcedural>(RainAudio->Sound), RainNoise, RainLow, RainDrop,
+				FMath::Clamp(float(Local.Wind.Size2D()) / 25.f, 0.f, 1.f));
+		}
+		if (Vol <= 0.01f && RainAudio->IsPlaying()) RainAudio->Stop();
 		if (Vol > 0.02f && !RainAudio->IsPlaying()) RainAudio->Play();
 		if (RainAudio->IsPlaying()) RainAudio->SetVolumeMultiplier(FMath::Max(Vol, 0.001f));
 	}
@@ -214,6 +234,7 @@ void UAerosPrecipitationComponent::Respawn(FParticle& P, bool bSolid, bool bAnyH
 	P.bSolid = bSolid;
 	P.bAlive = true;
 	P.Size = Rand.FRandRange(0.8f, 1.2f);
+	P.Bounce = 0.f;
 }
 
 void UAerosPrecipitationComponent::UpdateFallback(float DeltaTime)
@@ -229,6 +250,8 @@ void UAerosPrecipitationComponent::UpdateFallback(float DeltaTime)
 	const float HailMM = FMath::Max(Local.HailDiameter, 5.f);
 	const float HailVt = Aeros::Phys::HailTerminalVelocity(HailMM) * 100.f;
 	const float Time = GetWorld()->GetTimeSeconds();
+	// A coherent squall crosses the particle field. Keep the mean simulated wind.
+	const FVector Squall = Wind * (0.13 * FMath::Sin(1.7 * Time) + 0.06 * FMath::Sin(4.1 * Time));
 	const FTransform Hidden(FQuat::Identity, FVector(Center.X, Center.Y, -1e7), FVector::ZeroVector);
 
 	for (int32 K = 0; K < Particles.Num(); ++K)
@@ -247,21 +270,37 @@ void UAerosPrecipitationComponent::UpdateFallback(float DeltaTime)
 		if (!P.bAlive || P.bSolid != bWantSolid) Respawn(P, bWantSolid, true);
 
 		FVector Vel;
-		if (!P.bSolid)          Vel = FVector(0, 0, -900.f) + Wind * 0.8;
+		if (!P.bSolid) Vel = FVector(0, 0, -FMath::Clamp(760.f * P.Size, 550.f, 920.f)) + (Wind + Squall) * (1.1 - 0.3 * P.Size);
 		else if (bSnow || bMixed) Vel = FVector(FMath::Sin(Time * 1.7f + K) * 40.f, FMath::Cos(Time * 1.3f + K) * 40.f, -110.f) + Wind;
-		else                    Vel = FVector(0, 0, -HailVt) + Wind * 0.5;
+		else if (bHail && P.Bounce > 0.f)
+		{
+			P.Vel.Z -= 981.f * DeltaTime;
+			Vel = P.Vel;
+		}
+		else Vel = FVector(0, 0, -HailVt * P.Size) + Wind * 0.5;
 		P.Pos += Vel * DeltaTime;
 
 		// Wrap around the viewer so the volume follows the camera
 		FVector D = P.Pos - Center;
 		if (FMath::Abs(D.X) > Radius) P.Pos.X -= FMath::Sign(D.X) * 2.f * Radius;
 		if (FMath::Abs(D.Y) > Radius) P.Pos.Y -= FMath::Sign(D.Y) * 2.f * Radius;
-		if (P.Pos.Z < GroundZ) Respawn(P, P.bSolid, false);
+		if (P.Pos.Z < GroundZ)
+		{
+			if (bHail && P.bSolid && P.Bounce == 0.f && !Local.bOcean && Local.FloodDepth < 0.04f)
+			{
+				P.Pos.Z = GroundZ + HailMM * 0.05f;
+				P.Bounce = 1.f;
+				P.Vel = Vel * 0.18;
+				P.Vel.Z = FMath::Clamp(-Vel.Z * (0.16 - 0.08 * Local.Wetness), 60.0, 410.0);
+			}
+			else Respawn(P, P.bSolid, false);
+		}
 
 		if (!P.bSolid)
 		{
 			const FVector Dir = Vel.GetSafeNormal();
-			RainTransforms[K] = FTransform(FRotationMatrix::MakeFromZ(Dir).ToQuat(), P.Pos, FVector(0.012f, 0.012f, 0.45f * P.Size));
+			const float Length = FMath::Clamp(float(Vel.Size()) * 0.00042f, 0.20f, 0.72f);
+			RainTransforms[K] = FTransform(FRotationMatrix::MakeFromZ(Dir).ToQuat(), P.Pos, FVector(0.012f * P.Size, 0.012f * P.Size, Length));
 			SolidTransforms[K] = Hidden;
 		}
 		else

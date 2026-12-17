@@ -67,6 +67,13 @@ enum class EAerosCloudGenus : uint8
 	None, Cumulus, Stratus, Stratocumulus, Nimbostratus, Altocumulus, Altostratus, Cirrus, Cirrostratus, Cirrocumulus, Cumulonimbus
 };
 
+UENUM(BlueprintType)
+enum class EAerosCloudSpecies : uint8
+{
+	None, Humilis, Mediocris, Congestus, Stratiformis, Lenticularis, Castellanus, Floccus,
+	Fibratus, Uncinus, Spissatus, Nebulosus, Fractus, Calvus, Capillatus
+};
+
 /** Life stage of a thunderstorm. */
 UENUM(BlueprintType)
 enum class EAerosStormStage : uint8
@@ -270,6 +277,9 @@ struct AEROSWEATHER_API FAerosWeatherSample
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros|Clouds") EAerosCloudGenus LowCloud = EAerosCloudGenus::None;
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros|Clouds") EAerosCloudGenus MidCloud = EAerosCloudGenus::None;
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros|Clouds") EAerosCloudGenus HighCloud = EAerosCloudGenus::None;
+	UPROPERTY(BlueprintReadOnly, Category = "Aeros|Clouds") EAerosCloudSpecies LowSpecies = EAerosCloudSpecies::None;
+	UPROPERTY(BlueprintReadOnly, Category = "Aeros|Clouds") EAerosCloudSpecies MidSpecies = EAerosCloudSpecies::None;
+	UPROPERTY(BlueprintReadOnly, Category = "Aeros|Clouds") EAerosCloudSpecies HighSpecies = EAerosCloudSpecies::None;
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros|Clouds") float LowCloudCover = 0.f;
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros|Clouds") float MidCloudCover = 0.f;
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros|Clouds") float HighCloudCover = 0.f;
@@ -344,6 +354,10 @@ struct AEROSWEATHER_API FAerosStormData
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros") float Intensity = 0.f;      // 0-1
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros") float MaxReflectivity = 0.f;// dBZ
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros") float MaxUpdraft = 0.f;     // m/s
+	UPROPERTY(BlueprintReadOnly, Category = "Aeros") bool bSquallLine = false;
+	UPROPERTY(BlueprintReadOnly, Category = "Aeros") bool bBowEcho = false;
+	UPROPERTY(BlueprintReadOnly, Category = "Aeros") float SevereTrackKm = 0.f;
+	UPROPERTY(BlueprintReadOnly, Category = "Aeros") float DownburstMs = 0.f;
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros") float MaxHail = 0.f;        // mm
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros") float MaxRainRate = 0.f;    // mm/h
 	UPROPERTY(BlueprintReadOnly, Category = "Aeros") float CloudTop = 0.f;       // m

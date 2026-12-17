@@ -354,6 +354,15 @@ namespace CloudTypeTests
 	{
 		using namespace Aeros::CloudTypes;
 		FAutoTestBase T;
+		{
+			const auto Ridge = SpeciesWeights(-0.7f, 5.f, 0.6f, 5.f);
+			const auto Towers = SpeciesWeights(0.f, 7.8f, 0.8f, 30.f);
+			const auto Tufts = SpeciesWeights(0.f, 7.8f, 0.25f, 5.f);
+			T.TestTrue("Stable ridge flow gives lenses", Species(EGenus::Altocumulus, 500, 0.6f, Ridge) == ESpecies::Lenticularis);
+			T.TestTrue("Elevated instability makes towers or detached tufts", Species(EGenus::Altocumulus, 600, 0.8f, Towers) == ESpecies::Castellanus && Species(EGenus::Altocumulus, 600, 0.25f, Tufts) == ESpecies::Floccus);
+			T.TestTrue("Ice profiles respect shear and opacity", Species(EGenus::Cirrus, 1000, 0.5f, Towers) == ESpecies::Uncinus && Species(EGenus::Cirrus, 1000, 0.5f, Ridge) == ESpecies::Fibratus && Species(EGenus::Cirrus, 1000, 0.9f, Ridge) == ESpecies::Spissatus);
+			T.TestTrue("No species in clear air or nimbostratus", Species(EGenus::None, 0, 0, Ridge) == ESpecies::None && Species(EGenus::Nimbostratus, 4000, 1, Ridge) == ESpecies::None);
+		}
 		auto Summer = []() { FColumn C; C.T = 28.f; C.RH = 0.5f; C.T850 = 14.f; C.RH850 = 0.4f; C.T500 = -12.f; C.LCL = 1400.f; C.BLTop = 1800.f; C.SurfaceHeatFlux = 250.f; C.CAPE = 300.f; C.Wind = 4.f; C.UpperRH = 0.4f; return C; };
 		{
 			const FColumn C = Summer();

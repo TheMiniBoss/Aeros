@@ -11,6 +11,9 @@ namespace AerosStormNames
 	/** "Supercellule classique", "Supercellule HP", "Orage multicellulaire"... */
 	inline FString KindFr(const FAerosStormData& S)
 	{
+		if (S.SevereTrackKm > 400.f) return TEXT("Derecho potentiel");
+		if (S.bBowEcho) return TEXT("Ligne en arc");
+		if (S.bSquallLine) return TEXT("Ligne de grains");
 		if (S.Type == EAerosStormType::Supercell)
 		{
 			switch (S.SupercellType)
@@ -61,9 +64,12 @@ namespace AerosStormNames
 	{
 		TArray<FString> Parts;
 		const EAerosCloudGenus Layers[3] = { S.LowCloud, S.MidCloud, S.HighCloud };
-		for (EAerosCloudGenus G : Layers)
+		const EAerosCloudSpecies Species[3] = { S.LowSpecies, S.MidSpecies, S.HighSpecies };
+		for (int32 Index = 0; Index < 3; ++Index)
 		{
-			const FString Name = CloudGenusFr(G, S.CumulusSpecies);
+			FString Name = CloudGenusFr(Layers[Index]);
+			if (Species[Index] != EAerosCloudSpecies::None)
+				Name += TEXT(" ") + StaticEnum<EAerosCloudSpecies>()->GetNameStringByValue(int64(Species[Index])).ToLower();
 			if (!Name.IsEmpty()) Parts.Add(Name);
 		}
 		return FString::Join(Parts, TEXT(", "));

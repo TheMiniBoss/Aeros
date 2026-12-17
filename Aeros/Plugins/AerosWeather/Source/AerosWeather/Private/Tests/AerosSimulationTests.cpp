@@ -21,6 +21,15 @@ bool FAerosPhysicsTest::RunTest(const FString& Parameters)
 	TestTrue(TEXT("Hail 30 m/s updraft ~ 4.5 cm"), FMath::IsNearlyEqual(MaxHailForUpdraft(30.f), 45.f, 2.f));
 	TestEqual(TEXT("EF2 at 55 m/s"), EFScale(55.f), 2);
 	TestEqual(TEXT("Cat 4 at 65 m/s"), SaffirSimpson(65.f), 4);
+	TestEqual(TEXT("No warm layer, no hail melt"), HailMeltMM(0.f, 15.f, 20.f), 0.f);
+	TestTrue(TEXT("Larger hail melts less"), HailMeltMM(3000.f, 40.f, 20.f) < HailMeltMM(3000.f, 12.f, 20.f));
+	TestTrue(TEXT("Hot layer increases melting"), HailMeltMM(3000.f, 20.f, 30.f) > HailMeltMM(3000.f, 20.f, 8.f));
+	TestEqual(TEXT("Saturated column retains rain"), RainEvaporationFraction(1.f, 1.f, 1500.f, 1.f, 2.f), 0.f);
+	const float LightLoss = RainEvaporationFraction(0.55f, 0.6f, 1500.f, 0.5f, 1.f);
+	TestTrue(TEXT("Heavy rain loses a smaller fraction"), LightLoss > RainEvaporationFraction(0.55f, 0.6f, 1500.f, 0.5f, 30.f));
+	TestTrue(TEXT("Lower base shortens exposure"), LightLoss > RainEvaporationFraction(0.55f, 0.6f, 500.f, 0.5f, 1.f));
+	const float DryLoss = RainEvaporationFraction(0.f, 0.f, 4000.f, 1.f, 0.1f);
+	TestTrue(TEXT("Dry virga bounded by available rain"), DryLoss > 0.98f && DryLoss <= 1.f);
 	return true;
 }
 
@@ -151,6 +160,20 @@ bool FAerosStormTrackTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Interpolated storm sits a quarter of the way"), M1 && FVector::Dist2D(M1->Location, FVector(1000, 0, 0)) < 1.0
 			&& FVector::Dist2D(M1->UpdraftLocation, FVector(2000, 200, 0)) < 1.0 && FMath::Abs(M1->Intensity - 0.3f) < 1e-4f);
 		TestTrue(TEXT("New storm shown as it is, vanished one dropped"), M9 && FVector::Dist2D(M9->Location, Born.Location) < 1.0 && !bGone);
+		const FVector V(12, -3, 0), End(36000, -9000, 0);
+		bool bBounded = true, bConstant = true;
+		double LastX = 0.0;
+		for (int32 I = 0; I <= 100; ++I)
+		{
+			const double T = I / 100.0;
+			const FVector At = FAerosSnapshot::TrackPoint(FVector::ZeroVector, End, V, V, 30., T);
+			bConstant &= FVector::Dist2D(At, End * T) < 0.01;
+			const double X = FAerosSnapshot::TrackPoint(FVector::ZeroVector, End, V * -5., V * 20., 30., T).X;
+			bBounded &= X >= LastX && X <= End.X;
+			LastX = X;
+		}
+		TestTrue(TEXT("Constant storm velocity across frames"), bConstant);
+		TestTrue(TEXT("Tracking corrections never reverse or overshoot"), bBounded && LastX == End.X);
 	}
 	// The rest (an updraft pulsing between cells) is glided out on display by UAerosWeatherSubsystem
 	TestTrue(TEXT("Updraft moves smoothly (error vs predicted motion < 1.5 km per minute, was > 12)"), WorstKm < 1.5f);
@@ -554,6 +577,18 @@ bool FAerosCloudVolumeTest::RunTest(const FString& Parameters)
 		TestTrue(TEXT("Storm base raised by the ground height (none at LCL above sea, dense at ground + LCL)"), Below < 0.05f && Above > 0.5f);
 	}
 	TestTrue(TEXT("Clear below the cloud base away from storms"), FAerosCloudVolume::SampleDensity(SingleGrid, Desc, Upwind, 0.3f) < 0.05f);
+	{
+		FAerosCloudVolumeDesc D;
+		D.NX = D.NY = D.NZ = 2;
+		D.SizeKm = D.HeightKm = 2.f;
+		TArray<uint8> G;
+		G.SetNumZeroed(16);
+		G[0] = 255;
+		TestTrue(TEXT("Volume attachment samples all eight density corners"),
+			FMath::Abs(FAerosCloudVolume::DensityAt(G, D, FVector(0,0,100000)) - 0.125f) < 1.e-5f);
+		TestTrue(TEXT("Volume attachment rejects outside positions"),
+			FAerosCloudVolume::DensityAt(G, D, FVector(200000,0,100000)) < 0.f);
+	}
 	// --- Life and flavour of a storm, on its shape alone (cells cleared): a storm moving east
 	{
 		FAerosSnapshot Bare = Single;

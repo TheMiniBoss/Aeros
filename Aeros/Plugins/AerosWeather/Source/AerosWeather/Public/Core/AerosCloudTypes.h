@@ -200,6 +200,44 @@ namespace Aeros
 			return L.High.Form > 0.75f ? EGenus::Cirrocumulus : EGenus::Cirrus;
 		}
 
+		// Continuous visual proxies, not categorical IDs: interpolate these across
+		// grid cells and snapshots, then name the dominant species for queries.
+		struct FSpeciesWeights
+		{
+			float Lens, Turrets, Tufts, Hooks;
+		};
+
+		inline FSpeciesWeights SpeciesWeights(float SlopeFlow, float Lapse, float Cover, float Shear)
+		{
+			const float Unstable = Smooth01((Lapse - 6.1f) / 1.4f);
+			const float Lens = Smooth01((FMath::Abs(SlopeFlow) - 0.06f) / 0.45f) * (1.f - Unstable);
+			const float Connected = Smooth01((Cover - 0.32f) / 0.4f);
+			return { Lens, Unstable * Connected, Unstable * (1.f - Connected), Smooth01((Shear - 10.f) / 16.f) };
+		}
+
+		using ESpecies = EAerosCloudSpecies;
+		inline ESpecies Species(EGenus G, float Depth, float Cover, const FSpeciesWeights& W)
+		{
+			switch (G)
+			{
+			case EGenus::Cumulus: return Depth < 700.f ? ESpecies::Humilis : Depth < 2500.f ? ESpecies::Mediocris : ESpecies::Congestus;
+			case EGenus::Stratus: return Cover < 0.45f ? ESpecies::Fractus : ESpecies::Nebulosus;
+			case EGenus::Stratocumulus:
+			case EGenus::Cirrocumulus: return ESpecies::Stratiformis;
+			case EGenus::Altocumulus:
+				if (W.Lens > 0.5f) return ESpecies::Lenticularis;
+				if (W.Turrets > 0.4f) return ESpecies::Castellanus;
+				if (W.Tufts > 0.4f) return ESpecies::Floccus;
+				return ESpecies::Stratiformis;
+			case EGenus::Cirrus:
+				if (Cover > 0.78f) return ESpecies::Spissatus;
+				return W.Hooks > 0.5f ? ESpecies::Uncinus : ESpecies::Fibratus;
+			case EGenus::Cirrostratus: return W.Hooks > 0.5f ? ESpecies::Fibratus : ESpecies::Nebulosus;
+			case EGenus::Cumulonimbus: return Depth > 8500.f ? ESpecies::Capillatus : ESpecies::Calvus;
+			default: return ESpecies::None;
+			}
+		}
+
 		/** Cumulus species by depth: 0 humilis (< 0.7 km), 1 mediocris (< 2.5 km), 2 congestus. */
 		inline int32 CumulusSpecies(float DepthM)
 		{

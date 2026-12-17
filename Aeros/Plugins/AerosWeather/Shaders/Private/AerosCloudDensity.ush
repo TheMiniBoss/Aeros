@@ -10,7 +10,10 @@
 Texture2D WeatherMap;     // R cover, G base (0-5 km), B top (0-16 km), A precipitation
 Texture2D ShapeMap;       // R anvil cover, G updraft, B gust front / shelf, A convective activity
 Texture2D LayerMapA;      // R mid cover, G mid base (/10 km), B mid form (0 As .. 1 Ac), A low form (0 St .. 0.5 Sc .. 1 Cu)
-Texture2D LayerMapB;      // R high cover, G high base (/16 km), B high form (0 Cs .. 0.5 Ci .. 1 Cc), A mid top (/10 km)
+Texture2D LayerMapB;      // R high cover, G high base (/16 km), B high form, A mid top (/10 km)
+Texture2D SpeciesMap;     // R lens, G turrets, B detached tufts, A ice hooks
+Texture2D FallMap;        // R hail / 60 mm, G RH, B terrain / 8 km, A sqrt(evaporated mm/h / 16)
+uint CloudPreview;        // 0 simulation, 1..13 isolated density profiles
 float2 HighWindDir;       // world xy, unit: cirrus streaks lie along the upper wind
 Texture3D VolumePrev;     // voxel storm anatomy (R cloud, G rain / dark), previous build
 Texture3D VolumeCur;      // current build
@@ -21,6 +24,7 @@ float4 RectCurCm;
 float VolumeBlend;
 float VolumeWeight;
 float3 NoiseOffsetKm;
+float LiftPhase; // 0..1, paused with the simulation. Integer tile offsets loop seamlessly.
 
 // Tornadoes (see FAerosCloudTornado and Core/AerosFunnel.h)
 float4 TornadoA[4];   // ground km xyz, cloud base km
@@ -28,7 +32,7 @@ float4 TornadoB[4];   // axis Bezier P1.xy, P2.xy (km offsets from the ground po
 float4 TornadoC[4];   // top offset xy (km), Vmax (m/s), core radius (km)
 float4 TornadoD[4];   // K, spin phase, rope-out, sub-vortices
 float4 TornadoE[4];   // dust tint rgb, sub-vortex phase
-float4 TornadoF[4];   // fade
+float4 TornadoF[4];   // fade, profile at foot / waist / crown
 uint NumTornadoes;
 uint TornadoDebug;
 
@@ -45,28 +49,33 @@ SamplerState NoiseSampler;
 
 struct FAerosCloudSample
 {
-	float Density;   // 0-1 (extinction per km = Density * 80 * (1 + 3 * Dark))
+	float Density;   // 0-1, converted to extinction by AerosCloudExtinction
 	float Dark;      // 0-1, rain greying
 	float Height;    // 0 at the cloud base, 1 at its top (ambient light)
 	float3 Tint;     // albedo tint (1 = cloud; earth or spray colour in a tornado's dust whirl)
 	float Puff;      // 0-1: how much of the density is billowed (cumulus, storm towers) rather than layered
+	uint LayerKind;   // 0 convective, 1 layered, 2 ice, 3 deck, 4 storm, 5 rain veil, 6 wall
+	float DeckOD;     // remaining optical depth directly above an overcast sample
 };
 
 float AerosCloudOctaves(float DistKm)
 {
-	// Detail octaves: 4 within ~2 km, 3 at ~4 km, 2 at ~8 km (half an octave further than before: the
-	// clouds read as smooth clay without their smaller billows)
-	return clamp(5.0 - log2(max(DistKm, 0.5)), 1.0, 4.0);
+	// Retain the intermediate billows beyond the foreground. The finest
+	// frequencies still fade before their wavelength falls below a ray step.
+	return clamp(5.65 - log2(max(DistKm, 0.5)), 1.0, 4.0);
 }
 
 float AerosCloudStepKm(float DistKm)
 {
-	return clamp(0.06 + 0.012 * DistKm, 0.06, 0.5);
+	// Resolve the first metres through a cloud without spending the entire
+	// march budget near a camera looking into empty sky.
+	return lerp(0.012, min(0.034 + 0.010 * DistKm, 0.5), smoothstep(0.0, 0.45, DistKm));
 }
 
 float AerosCloudExtinction(FAerosCloudSample S)
 {
-	return S.Density * 80.0 * (1.0 + 3.0 * S.Dark);
+	// Keep small billows translucent across multiple samples.
+	return S.Density * lerp(80.0, 43.0, S.Puff) * (1.0 + 3.0 * S.Dark);
 }
 
 // Detail octave of index I: its mean when Octaves <= I, itself when Octaves >= I + 1.
@@ -135,12 +144,30 @@ float AerosDustRadiusKm(uint i)
 	return A > 1.0 ? max(TornadoC[i].w, 0.005) * (A + sqrt(A * A - 1.0)) : 0.0;
 }
 
+// The pressure model drives descent and lift. Sample the actor's profile
+// only where condensation has formed, with an expanding collar at the top.
+float AerosProfileRadius(uint i, float H)
+{
+	float Rc = max(TornadoC[i].w, 0.005);
+	float Base = max(TornadoA[i].w, 0.05);
+	float Raw = AerosFunnelRadiusKm(TornadoC[i].z, Rc, Base, TornadoD[i].x, H);
+	float z = saturate(H / Base);
+	float3 Profile = TornadoF[i].yzw;
+	float u = saturate(z / 0.45);
+	float Lower = lerp(Profile.x, Profile.y, u * (1.0 + u - u * u));
+	float Width = lerp(Lower, Profile.z, smoothstep(0.45, 1.0, z));
+	float Radius = Rc * lerp(Width, 0.22, TornadoD[i].z);
+	float Flare = smoothstep(0.67, 1.0, z);
+	float Shaped = Radius * (1.0 + 0.42 * Flare) + Flare * min(0.11, 0.23 * Base);
+	return min(AerosFunnelCapKm(Rc), Shaped * smoothstep(0.0, 0.5 * Rc, Raw));
+}
+
 // Radius (km) of what needs fine ray steps at height HKm: the funnel (and its sub-vortices) and the dust
 // whirl near the ground. The wall cloud is smooth: normal steps are enough there.
 float AerosTornadoFineBoundAtKm(uint i, float HKm)
 {
 	float RcKm = max(TornadoC[i].w, 0.005);
-	float Rf = min(AerosFunnelRadiusKm(TornadoC[i].z, RcKm, TornadoA[i].w, TornadoD[i].x, HKm), AerosFunnelCapKm(RcKm));
+	float Rf = AerosProfileRadius(i, HKm);
 	float Dust = HKm < 0.25 ? AerosDustRadiusKm(i) : 0.0;
 	float Sub = TornadoD[i].w > 0.0 ? RcKm * 1.0 : 0.0;
 	return max(Rf * 1.15, max(Dust, Sub)) + 0.03;
@@ -150,10 +177,10 @@ float AerosTornadoFineBoundAtKm(uint i, float HKm)
 float AerosTornadoBoundAtKm(uint i, float HKm)
 {
 	float RcKm = max(TornadoC[i].w, 0.005);
-	float Rf = min(AerosFunnelRadiusKm(TornadoC[i].z, RcKm, TornadoA[i].w, TornadoD[i].x, HKm), AerosFunnelCapKm(RcKm));
+	float Rf = AerosProfileRadius(i, HKm);
 	float Dust = HKm < 0.25 ? AerosDustRadiusKm(i) : 0.0;
 	float Sub = TornadoD[i].w > 0.0 ? RcKm * 1.0 : 0.0;
-	float Wall = HKm > AerosWallBottomKm(i) - 0.05 ? AerosWallRadiusKm(i) : 0.0;
+	float Wall = HKm > AerosWallBottomKm(i) - 0.12 ? 1.14 * AerosWallRadiusKm(i) : 0.0;
 	return max(max(Rf * 1.15, Wall), max(Dust, Sub)) + 0.05;
 }
 
@@ -168,7 +195,7 @@ bool AerosInTornadoBounds(uint i, float3 PosKm)
 	// Quick reject: a vertical cylinder around the whole leaning tornado (most cloud samples are far away)
 	float2 Mid = TornadoA[i].xy + 0.5 * TornadoC[i].xy;
 	float Lean = 0.5 * length(TornadoC[i].xy) + max(length(TornadoB[i].xy), length(TornadoB[i].zw - 0.5 * TornadoC[i].xy));
-	float RQuick = 2.3 + Lean;   // wall cloud (<= 2 km, ragged +10 %) + margin
+	float RQuick = max(2.4, AerosDustRadiusKm(i) + 0.05) + Lean;
 	if (dot(PosKm.xy - Mid, PosKm.xy - Mid) > RQuick * RQuick)
 	{
 		return false;
@@ -178,23 +205,27 @@ bool AerosInTornadoBounds(uint i, float3 PosKm)
 	return dot(PosKm.xy - C, PosKm.xy - C) < R * R;
 }
 
-bool AerosNearTornado(float3 PosKm)
+// Resolve the narrow condensation core independently of the much wider dust skirt.
+float AerosTornadoStep(float3 PosKm, out bool Near)
 {
+	Near = false;
+	float Stride = 0.06;
 	for (uint i = 0; i < NumTornadoes; ++i)
 	{
 		float H = PosKm.z - TornadoA[i].z;
 		if (H < -0.05 || H > TornadoA[i].w + 0.05)
-		{
 			continue;
-		}
-		float2 C = AerosTornadoAxis(i, H);
-		float R = AerosTornadoFineBoundAtKm(i, H);
-		if (dot(PosKm.xy - C, PosKm.xy - C) < R * R)
+
+		float d = length(PosKm.xy - AerosTornadoAxis(i, H));
+		if (d < AerosTornadoFineBoundAtKm(i, H))
 		{
-			return true;
+			Near = true;
+			float Rc = max(TornadoC[i].w, 0.005);
+			float R = AerosProfileRadius(i, H);
+			Stride = min(Stride, d < max(R, Rc) + 0.04 ? clamp(0.26 * R, 0.003, 0.026) : 0.035);
 		}
 	}
-	return false;
+	return Stride;
 }
 
 // Conservative ray interval [t0, t1] (km) through tornado i's whole volume: a vertical cylinder that holds
@@ -249,9 +280,8 @@ void AerosTornadoRayInterval(uint i, float3 OriginKm, float3 Dir, out float t0, 
 
 // Rotating striation noise around tornado i's axis: the sample point is turned with the vortex, so the
 // pattern spins rigidly; stretched along the height. Smooth noise only (nothing under ~10 m).
-float AerosTornadoStriation(uint i, float2 Rel, float HKm, float Scale, float PhaseScale)
+float AerosTornadoStriation(uint i, float2 Rel, float HKm, float Scale, float Ph)
 {
-	float Ph = TornadoD[i].y * PhaseScale;
 	float c = cos(Ph);
 	float s = sin(Ph);
 	float2 R = float2(c * Rel.x + s * Rel.y, -s * Rel.x + c * Rel.y);
@@ -276,48 +306,80 @@ float AerosFunnelDensity(uint i, float3 PosKm, out float Dark)
 	float2 Rel = PosKm.xy - C;
 	float2 Slope = AerosTornadoAxisSlope(i, H);
 	float CosTilt = rsqrt(1.0 + dot(Slope, Slope));
-	float Dist = length(Rel) * CosTilt;
+	// Project onto the plane normal to the tangent. Only the along-tilt component contracts.
+	float Parallel = dot(Rel, Slope) * CosTilt;
+	float Dist = sqrt(max(dot(Rel, Rel) - Parallel * Parallel, 0.0));
 
-	float Rf = min(AerosFunnelRadiusKm(Vmax, RcKm, Base, K, H), AerosFunnelCapKm(RcKm));
+	float Rf = AerosProfileRadius(i, H);
+	// Dust can extend several core radii beyond the condensation. Avoid
+	// sampling striations and all orbiting vortices in that empty annulus.
 	float NumSub = TornadoD[i].w;
+	if (Dist > 1.26 * Rf + (NumSub > 0.0 ? RcKm : 0.01)) return 0.0;
 	// Sub-vortices merge back into one funnel as the tornado ropes out
 	float SubK = NumSub > 0.0 ? saturate(1.0 - TornadoD[i].z / 0.6) : 0.0;
 	float Dens = 0.0;
 	if (Rf > 0.0)
 	{
-		float n = AerosTornadoStriation(i, Rel, H, max(Rf * 1.5, 0.04), 1.0);
-		float RfMod = Rf * (1.0 + 0.2 * (n - 0.5));
-		float Skin = clamp(Rf * 0.1, 0.005, 0.015);
-		// With sub-vortices the parent stays a dense wedge (it was a faint veil: an EF5 looked like five
-		// thin ropes circling instead of a wedge)
-		Dens = smoothstep(RfMod, RfMod - Skin, Dist) * lerp(1.0, 0.85, SubK);
+		// Twist the sampling frame with height. Stable core scale avoids pinching the
+		// striations into concentric rings where the condensation radius flares.
+		float z = H / max(Base, 0.05);
+		float Twist = z * (1.48 + 1.4 * TornadoD[i].z) + 0.12 * sin(z * 6.0 + TornadoE[i].w);
+		float2 Swirl = float2(Rel.x * cos(Twist) - Rel.y * sin(Twist),
+			Rel.x * sin(Twist) + Rel.y * cos(Twist));
+		float Scale = clamp(3.2 * RcKm, 0.105, 0.83);
+		// Both phases wrap independently at 2 pi. Fractional multiples would jump every turn.
+		float Bands = AerosTornadoStriation(i, Swirl, H, Scale, TornadoD[i].y);
+		float Shreds = AerosTornadoStriation(i, Swirl, H, Scale * 0.36, TornadoE[i].w);
+		float Filament = smoothstep(0.52, 0.79, 0.6 * Shreds + 0.4 * Bands);
+		float Rim = smoothstep(0.55, 1.0, Dist / max(Rf, 0.004));
+		float Wet = WeatherMap.SampleLevel(DataSampler, (PosKm.xy * 1e5 - DomainCm.xy) / DomainCm.zw + 0.5, 0).a;
+		float Tear = smoothstep(0.49, 0.79, 0.67 * (1.0 - Bands) + 0.33 * Shreds);
+		float Edge = Rf * (1.0 + 0.31 * (Bands - 0.5) + 0.13 * (Shreds - 0.5) + 0.08 * Filament
+			- Tear * Rim * (0.16 + 0.23 * TornadoD[i].z) * (1.0 - 0.56 * Wet));
+		float Skin = clamp(Rf * 0.32, 0.003, 0.075);
+		float Body = 1.0 - smoothstep(Edge - Skin, Edge + Skin * 0.35, Dist);
+		float Depth = saturate((Edge - Dist) / max(Rf, 0.006));
+		float Streak = saturate(2.2 * Bands + 1.4 * Shreds - 1.41 + 0.35 * Filament);
+		Dens = Body * lerp(0.052 + 0.29 * Streak, 0.74, Depth)
+			* smoothstep(0.0, 0.009, Rf) * lerp(1.0, 0.23 + 0.77 * smoothstep(0.0, 0.32, z), SubK);
+		// Thin helical shreds detach from the rim. Rain fills the gaps in
+		// the inflow without making a dissipated funnel reappear.
+		float Spiral = AerosTornadoStriation(i, Swirl, H + 0.14 * sin(Twist + TornadoD[i].y),
+			Scale * 0.62, TornadoD[i].y + 3.2 * z);
+		float Thread = smoothstep(0.51, 0.75, Spiral + 0.31 * (Shreds - 0.5));
+		float Envelope = Rim * (1.0 - smoothstep(1.06, 1.25, Dist / max(Rf, 0.004)));
+		Dens = max(Dens, Envelope * Thread * (0.026 + 0.047 * Wet) * smoothstep(0.0,0.015,Rf));
 	}
 	// Multi-vortex: suction vortices orbiting at the wedge's surface, seen at its foot (they fade out
 	// above a quarter of the base height, inside the condensation)
-	const float SubLow = 1.0 - smoothstep(0.08, 0.25, H / max(Base, 0.05));
+	const float SubLow = 1.0 - smoothstep(0.12, 0.4, H / max(Base, 0.05));
 	for (int k = 0; k < 6; ++k)
 	{
 		if (float(k) >= NumSub || SubLow <= 0.0)
 		{
 			break;
 		}
-		float A = TornadoE[i].w + 6.2831853 * float(k) / NumSub;
-		float2 SubC = float2(cos(A), sin(A)) * max(0.7 * RcKm, Rf * 1.02);
-		float SubRc = RcKm * 0.2;
-		float SubRf = min(AerosFunnelRadiusKm(0.6 * Vmax, SubRc, Base, K, H), AerosFunnelCapKm(SubRc));
+		float Phase = TornadoD[i].y + 2.4 * float(k);
+		float A = TornadoE[i].w + 6.2831853 * float(k) / NumSub + 3.0 * H / max(Base, 0.05)
+			+ 0.16 * sin(Phase + H * 11.0) + 0.08 * sin(2.0 * Phase - H * 23.0);
+		float Orbit = lerp(1.09, 0.77, smoothstep(0.02, 0.4, H / Base));
+		float2 SubC = float2(cos(A), sin(A)) * max(0.7 * RcKm, Rf * (Orbit + 0.06 * sin(A * 3.0)));
+		float Life = smoothstep(-0.94, 0.68, sin(TornadoD[i].y + 2.4 * float(k)));
+		float SubRc = RcKm * lerp(0.12, 0.26, Life);
+		float SubRf = min(AerosFunnelRadiusKm(Vmax, SubRc, Base, K, H), 1.35 * SubRc);
 		if (SubRf > 0.0)
 		{
 			float SubDist = length(Rel - SubC) * CosTilt;
-			float SubSkin = clamp(SubRf * 0.15, 0.003, 0.01);
-			Dens = max(Dens, smoothstep(SubRf, SubRf - SubSkin, SubDist) * SubK * SubLow);
+			float SubSkin = clamp(SubRf * 0.23, 0.003, 0.014);
+			SubRf *= 0.91 + 0.16 * sin(Phase + H * 35.0) + 0.08 * sin(A * 4.0 - H * 63.0);
+			Dens = max(Dens, (1.0 - smoothstep(SubRf - SubSkin, SubRf, SubDist)) * SubK * SubLow * Life);
 		}
 	}
-	Dark = 0.45 * Dens;
+	Dark = smoothstep(0.0, 0.38, Dens) * lerp(0.74, 0.36, saturate(H / Base));
 	return Dens;
 }
 
-// Wall cloud: a bowl hanging under the base (lowest at the funnel, rising to the base at its rim), with a
-// ragged rim and spiral striations turning slower than the funnel.
+// Wall cloud: a lowered bowl with a ragged, undulating rim and spiral striations.
 float AerosWallDensity(uint i, float3 PosKm)
 {
 	float H = PosKm.z - TornadoA[i].z;
@@ -331,18 +393,22 @@ float AerosWallDensity(uint i, float3 PosKm)
 	float2 Rel = PosKm.xy - C;
 	float Rw = AerosWallRadiusKm(i);
 	float d = length(Rel);
-	float n = AerosTornadoStriation(i, Rel, H, 0.35, 0.15);
-	float Rim = Rw * (1.0 + 0.2 * (n - 0.5));
+	if (d > 1.14 * Rw) return 0.0;
+	float Ripple = 0.16 * sin(TornadoE[i].w);
+	float n = AerosTornadoStriation(i, Rel, H, 1.15, Ripple);
+	float Rim = Rw * (1.0 + 0.27 * (n - 0.5));
 	if (d > Rim)
 	{
 		return 0.0;
 	}
 	float x = saturate(d / Rim);
-	float LocalBottom = lerp(Bottom, Base, x * x) + (n - 0.5) * 0.06;
-	float Ang = atan2(Rel.y, Rel.x) - TornadoD[i].y * 0.15;
+	float Scud = AerosTornadoStriation(i, Rel, H, 0.48, Ripple * 1.7);
+	float LocalBottom = lerp(Bottom, Base, x * x) + ((n - 0.5) * 0.34 + (Scud - 0.5) * 0.18) * x;
+	float Ang = atan2(Rel.y, Rel.x) - Ripple;
 	float Spiral = 0.5 + 0.5 * sin(3.0 * Ang + 6.0 * x);
 	// A soft underside (200 m): a 60 m skin under 80 m ray steps came out as stacked rings
-	float Dens = smoothstep(LocalBottom - 0.06, LocalBottom + 0.14, H) * (1.0 - smoothstep(0.7, 1.0, x));
+	float Dens = smoothstep(LocalBottom - 0.06, LocalBottom + 0.12, H) * (1.0 - smoothstep(0.64, 1.0, x))
+		* (1.0 - smoothstep(Base - 0.025, Base + 0.05, H));
 	return Dens * (0.45 + 0.15 * Spiral);   // lighter than the funnel, which stands out darker
 }
 
@@ -352,7 +418,7 @@ float AerosDustDensity(uint i, float3 PosKm)
 	float H = PosKm.z - TornadoA[i].z;
 	float Vmax = TornadoC[i].z;
 	// 50-200 m high with the wind, and lower than a third of the cloud base; spray over water stays lower
-	float Spray = TornadoE[i].r > 0.7 ? 0.5 : 1.0;
+	float Spray = TornadoE[i].r > 0.7 ? lerp(0.55,1.22,smoothstep(32.0,86.0,Vmax)) : 1.0;
 	float Top = min(lerp(0.05, 0.2, saturate(Vmax / 100.0)), 0.33 * TornadoA[i].w) * Spray;
 	if (H < 0.0 || H > Top)
 	{
@@ -367,9 +433,19 @@ float AerosDustDensity(uint i, float3 PosKm)
 	{
 		return 0.0;
 	}
-	float n = AerosTornadoStriation(i, Rel, H, 0.06, 1.0);
-	float Fall = 1.0 - smoothstep(0.3 * Top, Top, H);
-	return 0.03 * saturate((V - 30.0) / 20.0) * Fall * (0.5 + n);
+	// Broad rotating plumes rise closest to the core. Outer debris stays near the ground.
+	float Plume = AerosTornadoStriation(i, Rel, H, clamp(RcM * 0.008, 0.25, 1.8), TornadoE[i].w);
+	float Grit = AerosTornadoStriation(i, Rel, H, 0.19, TornadoD[i].y);
+	float Lift = saturate((V - 30.0) / 30.0);
+	float LocalTop = Top * lerp(0.34, 1.0, Lift) * saturate(0.12 + 1.12 * Plume + 0.22 * Grit);
+	if (TornadoE[i].r > 0.7)
+	{
+		float Sheet = smoothstep(0.32,0.79,Grit + 0.16 * sin(34.0 * H - TornadoD[i].y));
+		LocalTop = max(LocalTop,Top * Lift * (0.25 + 0.72 * Sheet) * saturate(2.15 - X));
+	}
+	float Fall = 1.0 - smoothstep(0.12 * LocalTop, LocalTop, H);
+	float Soil = TornadoE[i].r > 0.7 ? 1.16 : lerp(0.22, 1.0, smoothstep(0.25, 0.48, TornadoE[i].r));
+	return 0.074 * Soil * Lift * Fall * saturate(2.05 * Plume + 1.12 * Grit - 0.94);
 }
 
 // Density added by the tornadoes at PosKm (funnel, wall cloud, dust whirl; debug bounds with
@@ -395,7 +471,9 @@ float AerosTornadoDensity(float3 PosKm, out float Dark, out float3 Tint)
 		{
 			D = F;
 			Dark = FDark;
-			Tint = 1.0;
+			// Self-shadowing of the dense condensation column. Let the thin
+			// outer strands catch the light independently of the dark core.
+			Tint = lerp(float3(1.05,1.05,1.05), float3(0.55,0.59,0.66), smoothstep(0.015,0.19,F));
 		}
 		float Wl = AerosWallDensity(i, PosKm) * TornadoF[i].x;
 		if (Wl > D)
@@ -449,7 +527,13 @@ float AerosStormWallDensity(float3 PosKm)
 		{
 			continue;
 		}
-		const float LocalBottom = lerp(Base - Depth, Base, xr * xr);
+		float2 Swirl = float2(cos(Ang), sin(Ang)) * d;
+		float3 Rag = ShapeNoise.SampleLevel(NoiseSampler, float3(Swirl / 3.8, (H - Base) / 1.8 - LiftPhase), 0.8).gba;
+		float Fray = dot(Rag - 0.5, float3(0.65, 0.32, 0.16));
+		float InflowLip = smoothstep(0.52, 0.9, Rag.g) * smoothstep(0.38, 0.74, xr);
+		float Wrap = 0.5 + 0.5 * cos(Ang - 2.1 * xr + 0.7 * Fray);
+		float Lowering = InflowLip * (0.12 + 0.28 * Wrap) + 0.14 * Wrap * smoothstep(0.35,0.82,xr);
+		const float LocalBottom = Base - Depth * (1.0 - xr * xr + Fray * smoothstep(0.1, 0.6, xr) + Lowering);
 		const float Spiral = 0.5 + 0.5 * sin(3.0 * Ang + 7.0 * xr);
 		// A soft underside (~200 m) as the tornado's wall cloud: a thin skin under 80 m steps drew rings
 		const float W = smoothstep(LocalBottom - 0.06, LocalBottom + 0.16, H) * (1.0 - smoothstep(0.75, 1.0, xr));
@@ -493,50 +577,139 @@ float AerosStormStriation(float3 PosKm, float DistKm)
 		}
 		const float Edge = smoothstep(0.45 * R, 0.85 * R, d) * (1.0 - smoothstep(1.15 * R, 1.4 * R, d));
 		const float Ang = atan2(Rel.y, Rel.x);
-		const float Band = 0.5 + 0.5 * sin(6.2831853 * (H - Base) / 0.45 + Ang + StormD[i].x);
+		// Inflow layers tilt around the rotating axis. The larger rolls
+		// remain visible even when the thinner secondary grooves fade.
+		float Az = Ang - StormD[i].x;
+		float Phase = (H - Base) * (7.2 + 0.5 * sin(Az)) - Az + 1.8 * d / R + 0.62 * sin(3.0 * Az);
+		float Inflow = 0.5 + 0.5 * cos(Az + 0.7 * d / R);
+		Phase += 0.8 * Inflow * sin(2.0 * Az + 3.5 * d / R);
+		float Roll = sin(3.0 * Az - 1.4 * H + 4.0 * d / R);
+		Phase += 0.65 * Roll + 0.28 * sin(Az - 4.1 * H);
+		float Band = 0.5 + 0.34 * sin(Phase) + 0.16 * sin(2.0 * Phase + Az);
+		Band *= lerp(0.73, 1.08, Inflow);
 		const float Height = smoothstep(Base, Base + 0.4, H) * (1.0 - smoothstep(Hi - 1.0, Hi, H));
-		F *= 1.0 - 0.65 * S * Edge * Height * Far * Band * Band;
+		F *= 1.0 - 0.92 * S * Edge * Height * Far * Band * Band;
 	}
 	return F;
 }
 
-// Middle layer (2-7 km): altostratus (form 0), a thick grey sheet with a soft, slowly undulating base; altocumulus
-// (form 1), a thin layer of rounded cells ~0.5 km wide ("galets") with gaps of sky between them.
-float AerosMidDensity(float3 P, float AltKm, float4 La, float4 Lb, float Lod)
+// A standing wave stays over terrain while moisture flows through it.
+// Broad crosswind ridges, broken by dry air, determine the shape of the
+// bank. A secondary cap condenses only above the strongest crests.
+float AerosLens(float2 World, float2 Advected, float H, float Depth, float Lod)
 {
-	const float Cover = La.r;
-	const float Base = La.g * 10.0;
-	const float Top = max(Lb.a * 10.0, Base + 0.25);
-	if (Cover < 1e-3 || AltKm < Base - 0.3 || AltKm > Top + 0.1)
-	{
-		return 0.0;
-	}
-	const float Form = La.b;
-	const float h = saturate((AltKm - Base) / (Top - Base));
-	// Base warped by a broad noise (+-0.3 km): an undulating underside, not a ruled plane
-	const float Warp = ShapeNoise.SampleLevel(NoiseSampler, P / 9.0 + float3(0.61, 0.17, 0.0), 3.0).r;
-	const float hw = saturate((AltKm - (Base + (Warp - 0.5) * 0.6)) / (Top - Base));
+	float2 Cross = float2(-HighWindDir.y, HighWindDir.x);
+	float2 Q = float2(dot(World, HighWindDir), dot(World, Cross));
+	float2 Flow = float2(dot(Advected, HighWindDir), dot(Advected, Cross));
+	// Localised wave packets. A smooth humidity field clips the crest instead
+	// of outlining every wavelength with the same closed ellipse.
+	float3 Air = ShapeNoise.SampleLevel(NoiseSampler, float3(Q / float2(52.0, 68.0), 0.39), 2.2).rgb;
+	// Interference between longer waves leaves dry gaps across several crests.
+	float2 Front = sin(float2(dot(Q, float2(0.223, -0.317)), dot(Q, float2(0.433, 0.163))) + float2(1.0, 0.45));
+	float Supply = dot(Front, float2(0.175, 0.155));
+	float Along = Q.x + 1.65 * (Air.r - 0.5) + 0.58 * (Air.b - 0.5);
+	float Phase = Along * 0.82 + 0.56 * sin(Q.y * 0.48 + Q.x * 0.16) - 0.55 + 0.94 * (Front.y - Front.x);
+	float Wave = 0.5 + 0.5 * cos(Phase);
+	float Humid = dot(Air, float3(0.46, 0.42, 0.12));
+	// The ridge is finite across the wind. Break long bands into isolated
+	// waves; only the strongest ones support a stack of lenses.
+	float Packet = 0.5 + 0.5 * cos(Q.y * 0.61 + 0.21 * Q.x + 1.65 * (Air.r - 0.5) - 1.35 + 1.23 * Front.x);
+	float Lift = Wave * 0.57 + Humid * 0.55 + Packet * 0.47 - 0.40 + Supply;
+	if (Lift < 0.79 || Wave < 0.27) return 0.0;
+
+	float3 Slip = ShapeNoise.SampleLevel(NoiseSampler, float3(Flow / float2(6.5, 11.0), H / 2.6), 0.68 + Lod * 0.34).rgb;
+	float3 Mist = DetailNoise.SampleLevel(NoiseSampler, float3(Flow / float2(3.9, 1.55), H / 1.25), 0.35 + Lod * 0.36).rgb;
+	float Stream = dot(Slip - 0.5, float3(0.11, 0.066, 0.036)) + (Mist.x - 0.5) * 0.045;
+	float Wet = smoothstep(0.81, 1.1, Lift + Stream * 0.56);
+	float Arch = 0.11 + 0.36 * Wave + 0.12 * sin(Phase) + 0.19 * Packet + 0.21 * (Air.z - 0.5);
+	float Z = H / max(Depth, 0.4) - Arch + Stream;
+	float HalfWidth = (0.25 + 0.14 * Air.g) * sqrt(Wet) * lerp(0.65, 1.0, Packet);
+	float Core = 1.0 - smoothstep(HalfWidth * 0.46, HalfWidth + 0.087, abs(Z));
+	float CapWidth = 0.17 * smoothstep(0.36, 0.95, Wet);
+	float Cap = (1.0 - smoothstep(CapWidth * 0.45, CapWidth + 0.068, abs(Z - 0.53 + 0.13 * sin(Phase))))
+		* smoothstep(0.36, 0.86, Wet);
+	float Crown = smoothstep(1.02, 1.21, Lift) * (1.0 - smoothstep(0.06, 0.155, abs(Z - 0.91 + 0.19 * sin(Phase))));
+	float Lee = smoothstep(-0.74, 0.68, sin(Phase));
+	float Veins = saturate(0.27 + 0.58 * Mist.g + 0.37 * Slip.b + 0.16 * Mist.r);
+	float Feather = smoothstep(0.79, 1.04, Lift + (Mist.g - 0.5) * 0.15);
+	return lerp(Wet, Feather, Lee) * Veins * (Core + 0.65 * Cap + 0.48 * Crown) * (1.0 - 0.47 * Lee);
+}
+
+// Altostratus and altocumulus. Only the cellular forms get billow lighting.
+float AerosMidDensity(float3 P, float AltKm, float4 La, float4 Lb, float Lod, float2 UV, out float Billow)
+{
+	Billow = 0.0;
+	float Cover = La.r;
+	float Base = La.g * 10.0;
+	float Depth = max(Lb.a * 10.0 - Base, 0.25);
+	float H = AltKm - Base;
+	if (Cover < 0.001 || H < -0.3 || H > Depth + 0.95) return 0.0;
+	float Form = La.b;
+	float3 Weights = CloudPreview == 0 ? SpeciesMap.SampleLevel(DataSampler, UV, 0).rgb :
+		float3(CloudPreview == 1, CloudPreview == 2, CloudPreview == 3);
+	// Ease transitions and keep the turrets and tufts on one shared
+	// coverage budget when neighbouring species overlap.
+	Weights = smoothstep(0.0, 1.0, Weights);
+	Weights.yz /= max(1.0, Weights.y + Weights.z);
+	Form = smoothstep(0.0, 1.0, Form);
+	float Lens = 0.0;
+	if (Form * Weights.x > 0.001)
+		Lens = AerosLens(P.xy + NoiseOffsetKm.xy, P.xy, H, Depth, Lod) * Cover * 0.17;
+	if (Form * Weights.x >= 0.999) return Lens;
+
+	float3 Broad = ShapeNoise.SampleLevel(NoiseSampler, P / float3(13.0, 11.0, 6.0), 1.9 + Lod * 0.28).rgb;
+	float Height = H - (Broad.r - 0.5) * 0.28;
+	float h = Height / Depth;
 	float As = 0.0;
-	if (Form < 0.95)
+	if (Form < 0.999)
 	{
-		const float Mottle = ShapeNoise.SampleLevel(NoiseSampler, P / 5.0, 2.0 + Lod * 0.3).r;
-		As = smoothstep(0.0, 0.2, hw) * (1.0 - smoothstep(0.75, 1.0, h)) * saturate(Cover * 1.4 - (1.0 - Mottle) * 0.5);
+		float Lace = DetailNoise.SampleLevel(NoiseSampler, P / float3(3.2, 5.2, 2.2), Lod * 0.45).a;
+		float Veil = (Broad.g - 0.5) * 0.2 + (Lace - 0.5) * 0.09;
+		As = smoothstep(-0.08, 0.18, h + Veil) * (1.0 - smoothstep(0.72, 1.0, h - Veil))
+			* saturate(Cover * 1.32 + Broad.r * 0.52 + Veil - 0.46) * 0.054;
 	}
-	float Ac = 0.0;
-	if (Form > 0.05)
+	if (Form < 0.001) return As;
+	float2 Q = float2(dot(P.xy, HighWindDir), dot(P.xy, float2(-HighWindDir.y, HighWindDir.x)));
+	Q += (Broad.rg - 0.5) * float2(0.32, 0.55);
+	float3 Cells = ShapeNoise.SampleLevel(NoiseSampler, float3(Q / float2(7.5, 5.6), 0.37), 0.6 + Lod * 0.32).rgb;
+	float Field = 0.73 * Cells.g + 0.17 * Cells.b + 0.1 * Cells.r;
+	float3 Billows = ShapeNoise.SampleLevel(NoiseSampler, float3(Q, Height) / 2.7 - float3(0,0,LiftPhase), 0.24 + Lod * 0.38).gba;
+	float Relief = dot(Billows - 0.5, float3(0.26, 0.16, 0.085));
+	if (Lod < 2.35)
 	{
-		// Cells flattened vertically (0.5 km wide, a few hundred metres thick), slight rows across the wind
-		const float3 Q = float3(P.xy / 4.0, P.z / 1.5);
-		const float Cells = ShapeNoise.SampleLevel(NoiseSampler, Q, 1.0 + Lod * 0.5).g;
-		const float Round = 1.0 - pow(abs(hw * 2.0 - 1.0), 2.0);
-		Ac = saturate((Cells * Round - (1.0 - Cover * 0.85)) * 3.0);
+		float3 Curls = DetailNoise.SampleLevel(NoiseSampler, float3(Q, Height) / 0.68 - float3(0,0,4.0 * LiftPhase), Lod * 0.4).rgb;
+		Relief += dot(Curls - 0.5, float3(0.12,0.055,0.035)) * saturate(2.35 - Lod);
 	}
-	return lerp(As * 0.06, Ac * 0.35, Form);
+	float Round = h * 2.0 - 1.0;
+	float Sheet = smoothstep(-0.05, 0.23, Field + Relief - (0.88 - Cover * 0.69) - Round * Round * 0.52);
+	float Castle = 0.0;
+	if (Weights.y > 0.001)
+	{
+		float Row = ShapeNoise.SampleLevel(NoiseSampler, float3(Q / float2(15.0, 6.5), 0.27), 1.2).g;
+		float Root = 0.61 * Row + 0.39 * Field + 0.21 * Cover;
+		float Bank = smoothstep(0.54, 0.83, Root + Relief) * (1.0 - smoothstep(0.16, 0.46, h - Relief));
+		float Rise = saturate(Height / (Depth + 0.82));
+		float Crown = Field * 0.66 + Row * 0.34 + Relief - 0.42 - 0.45 * Rise * Rise;
+		float Towers = smoothstep(0.01, 0.2, Crown) * (1.0 - smoothstep(0.81, 1.0, Rise));
+		Castle = max(Bank, Towers) * smoothstep(-0.07, 0.15, Height + Relief * 0.37);
+	}
+	float Flock = 0.0;
+	if (Weights.z > 0.001)
+	{
+		float Cap = h - 0.64;
+		Flock = smoothstep(0.49, 0.77, Field + Relief + 0.15 * Cover - Cap * Cap * 1.7);
+		float Tail = ShapeNoise.SampleLevel(NoiseSampler, float3((Q.x - 0.34 * h) / 1.8, Q.y / 1.3, Height / 8.0), 0.8 + Lod * 0.35).r;
+		Flock += 0.085 * smoothstep(0.61, 0.86, Field) * Tail * smoothstep(-0.24, 0.32, Height) * (1.0 - smoothstep(0.38, 0.68, h));
+	}
+	float Ac = Sheet * saturate(1.0 - Weights.y - Weights.z) + Castle * Weights.y + Flock * Weights.z;
+	Ac *= smoothstep(0.0, 0.15, Cover) * 0.42;
+	Billow = Form * (1.0 - Weights.x);
+	return lerp(As, lerp(Ac, Lens, Weights.x), Form);
 }
 
 // High layer (ice, 6-12 km): cirrus (form 0.5) as fibres stretched along the upper wind, cirrostratus (form 0)
 // as a faint veil, cirrocumulus (form 1) as tiny grains. Thin: the sun shows through (optical depth < 1).
-float AerosHighDensity(float3 P, float AltKm, float4 Lb, float Lod)
+float AerosHighDensity(float3 P, float AltKm, float4 Lb, float Lod, float2 UV)
 {
 	const float Cover = Lb.r;
 	const float Base = Lb.g * 16.0;
@@ -548,20 +721,43 @@ float AerosHighDensity(float3 P, float AltKm, float4 Lb, float Lod)
 	}
 	const float h = saturate((AltKm - Base) / Thick);
 	const float Profile = smoothstep(0.0, 0.3, h) * (1.0 - smoothstep(0.6, 1.0, h));
-	// Coordinates along / across the upper wind: fibres 10-20 km long, a few hundred metres wide
+	// Group ice filaments into curved fall streaks along the upper wind.
 	const float2 W = HighWindDir;
 	const float Along = dot(P.xy, W), Across = dot(P.xy, float2(-W.y, W.x));
 	const float Patch = ShapeNoise.SampleLevel(NoiseSampler, float3(Along / 40.0, Across / 25.0, 0.3), 3.0).r;
-	const float Fibre = ShapeNoise.SampleLevel(NoiseSampler, float3(Along / 24.0, Across / 2.5, AltKm / 3.0 + Along * 0.01), 0.5 + Lod * 0.5).r;
-	const float Ci = saturate((Fibre * 0.7 + Patch * 0.5) - (1.15 - Cover)) * 2.0;
-	const float Cs = saturate(Cover * 1.2 - (1.0 - Patch) * 0.6);
-	const float Grains = ShapeNoise.SampleLevel(NoiseSampler, P / 1.2, Lod * 0.5).b;
-	const float Cc = saturate((Grains * (0.6 + 0.6 * Patch)) - (1.1 - Cover * 0.6)) * 3.0;
-	float D = Form < 0.5 ? lerp(Cs * 0.004, Ci * 0.012, Form * 2.0) : lerp(Ci * 0.012, Cc * 0.02, Form * 2.0 - 1.0);
-	return D * Profile;
+	// Wind shear curves falling ice streaks. Keep fine fibres inside broader patches.
+	float Fall = 1.0 - h;
+	float Bend = ShapeNoise.SampleLevel(NoiseSampler, float3(Along / 24.0, Across / 13.0, 0.67), 2.25).r;
+	float Hook = CloudPreview == 0 ? SpeciesMap.SampleLevel(DataSampler, UV, 0).a : (CloudPreview == 5 ? 1.0 : 0.0);
+	// Advected, sheared ice ribbons. Vary curvature from one fall streak to the next.
+	float Curve = Hook * Fall * Fall;
+	float CrossWind = Across + 1.24 * (Patch - 0.5) + 0.56 * (Bend - 0.5) + Curve * (0.25 + 0.78 * Bend);
+	float3 Q = float3((Along - 0.7 * Fall - Curve * (3.4 + 2.2 * Patch)) / 20.0, CrossWind / 2.15, AltKm / 7.0 + Along * 0.021);
+	float3 Streak = ShapeNoise.SampleLevel(NoiseSampler, Q, 0.24 + Lod * 0.29).rgb;
+	float3 Fibre = ShapeNoise.SampleLevel(NoiseSampler, Q * float3(1.43, 3.8, 1.76) + (Streak.r - 0.5) * 0.13, 0.38 + Lod * 0.35).rgb;
+	float Lace = DetailNoise.SampleLevel(NoiseSampler, float3(Along / 3.8, CrossWind / 1.1, AltKm / 2.0) + (Fibre - 0.5) * 0.16, Lod * 0.22).a;
+	float Mask = smoothstep(0.24, 0.63, 0.58 * Patch + 0.42 * Bend + 0.65 * (Cover - 0.73));
+	float Strand = dot(Streak, float3(0.21,0.18,0.08)) + dot(Fibre,float3(0.22,0.11,0.06)) + (Lace - 0.5) * 0.26;
+	float Ci = Mask * smoothstep(0.41, 0.74, Strand) * lerp(0.22, 1.25, Bend);
+	float Head = smoothstep(0.54, 0.9, Streak.y + 0.22 * (Fibre.y - 0.5)) * smoothstep(0.48, 0.8, h);
+	Ci += Hook * Mask * Head * 1.55;
+	float ThickIce = smoothstep(0.7, 0.93, Cover);
+	float Ice = smoothstep(0.45, 0.81, Patch * 0.46 + Bend * 0.34 + Strand * 0.2);
+	Ci = lerp(Ci, Ci * 1.12 + 1.6 * Ice, ThickIce);
+	float Cs = saturate(Cover * 1.14 - (1.0 - Patch) * 0.56) * lerp(0.68 + 0.62 * Bend, 0.18 + 1.5 * Strand, Hook);
+	float Cc = 0.0;
+	if (Form > 0.5)
+	{
+		float3 Grains = ShapeNoise.SampleLevel(NoiseSampler, float3(Along / 2.9, CrossWind / 1.8, 0.58), 0.25 + Lod * 0.3).rgb;
+		float Row = smoothstep(0.32, 0.78, Streak.g + 0.13 * Patch);
+		Cc = Mask * Row * smoothstep(0.62 - Cover * 0.26, 0.84, dot(Grains, float3(0.11, 0.63, 0.26)) - 0.92 * (h - 0.5) * (h - 0.5));
+	}
+	float D = Form < 0.5 ? lerp(Cs * 0.004, Ci * 0.015, smoothstep(0.0,0.5,Form))
+		: lerp(Ci * 0.015, Cc * 0.043, smoothstep(0.5,1.0,Form));
+	return D * Profile * smoothstep(0.0, 0.12, Cover);
 }
 
-FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
+FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves, bool ViewRay)
 {
 	FAerosCloudSample Out;
 	Out.Density = 0.0;
@@ -569,23 +765,55 @@ FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
 	Out.Height = 0.5;
 	Out.Tint = 1.0;
 	Out.Puff = 0.0;
+	Out.LayerKind = 0u;
+	Out.DeckOD = 0.0;
 
 	const float AltKm = PosKm.z;
 	const float3 P = PosKm - NoiseOffsetKm;
 	const float2 XYCm = PosKm.xy * 1e5;
 
 	const float2 MapUV = (XYCm - DomainCm.xy) / DomainCm.zw + 0.5;
-	const float4 Wx = WeatherMap.SampleLevel(DataSampler, MapUV, 0);
-	const float4 Sx = ShapeMap.SampleLevel(DataSampler, MapUV, 0);
-	const float4 La = LayerMapA.SampleLevel(DataSampler, MapUV, 0);
-	const float4 Lb = LayerMapB.SampleLevel(DataSampler, MapUV, 0);
+	float4 Wx = WeatherMap.SampleLevel(DataSampler, MapUV, 0);
+	float4 Sx = ShapeMap.SampleLevel(DataSampler, MapUV, 0);
+	float4 La = LayerMapA.SampleLevel(DataSampler, MapUV, 0);
+	float4 Lb = LayerMapB.SampleLevel(DataSampler, MapUV, 0);
 
-	// Voxel coverage of this point (fades out over the last 12.5 % of the grid).
 	const float3 UnwarpedUVW = AerosCloudVoxelUVW(XYCm, AltKm, RectCurCm);
 	const float2 EdgeUV = abs(UnwarpedUVW.xy - 0.5) * 2.0;
-	const float VoxIn = VolumeWeight * (1.0 - smoothstep(0.875, 1.0, max(EdgeUV.x, EdgeUV.y)));
+	float VoxIn = VolumeWeight * (1.0 - smoothstep(0.875, 1.0, max(EdgeUV.x, EdgeUV.y)));
+	if (CloudPreview != 0u)
+	{
+		// Isolate the same production profiles in both trace and shadow passes.
+		VoxIn = 0.0;
+		Wx = 0.0;
+		Sx = 0.0;
+		La = 0.0;
+		Lb = 0.0;
+		if (CloudPreview <= 3u)
+		{
+			La = float4(CloudPreview == 3u ? 0.35 : 0.78, 0.32, 1.0, 0.0);
+			Lb.a = 0.4;
+		}
+		else if (CloudPreview <= 6u)
+			Lb = float4(CloudPreview == 6u ? 0.96 : 0.63, 0.5, 0.5, 0.0);
+		else if (CloudPreview == 7u)
+		{
+			Wx = float4(0.46, 0.26, 0.22, 0.0);
+			La.a = 1.0;
+		}
+		else if (CloudPreview == 8u) Sx.r = 0.9;
+		else if (CloudPreview <= 11u)
+		{
+			Wx = float4(0.76, 0.18, 0.1, 0.0);
+			if (CloudPreview == 10u) La.a = 0.5;
+			if (CloudPreview == 11u) Wx = float4(0.97, 0.21, 0.35, 0.21);
+		}
+		else Lb = float4(0.77, 0.5, CloudPreview == 12u ? 0.0 : 1.0, 0.0);
+	}
 
-	const float cover   = saturate(Wx.r);
+	// In fully resolved convective columns the final blend discards the
+	// fallback field entirely. Skip its neighbourhood search on both rays.
+	const float cover = (VoxIn >= 1.0 && Sx.a >= 0.4) ? 0.0 : saturate(Wx.r);
 	const float baseKm  = Wx.g * 5.0;
 	const float topKm   = max(Wx.b * 16.0, baseKm + 0.25);
 	const float anvilCv = Sx.r;
@@ -595,8 +823,8 @@ FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
 
 	float TornadoDark = 0.0;
 	float3 TornadoTint = 1.0;
-	const float TornadoDens = NumTornadoes > 0u ? AerosTornadoDensity(PosKm, TornadoDark, TornadoTint) : 0.0;
-	const float StormWallDens = NumStorms > 0u ? AerosStormWallDensity(PosKm) : 0.0;
+	const float TornadoDens = CloudPreview == 0u && NumTornadoes > 0u ? AerosTornadoDensity(PosKm, TornadoDark, TornadoTint) : 0.0;
+	const float StormWallDens = CloudPreview == 0u && NumStorms > 0u ? AerosStormWallDensity(PosKm) : 0.0;
 
 	// Nothing here: no 2D cloud, no rain, no anvil, no shelf, outside the voxel grid, no tornado, no wall cloud.
 	if (cover < 1e-3 && Wx.a < 1e-3 && anvilCv < 1e-3 && gust < 1e-3 && VoxIn < 1e-3 && TornadoDens <= 0.0 && StormWallDens <= 0.0 && La.r < 1e-3 && Lb.r < 1e-3)
@@ -604,8 +832,29 @@ FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
 		return Out;
 	}
 
-	// Level of detail as a continuous mip offset (0 near, 3 far) for the smooth noises.
 	const float Lod = 4.0 - Octaves;
+	float MidBillow;
+	const float midD = AerosMidDensity(P, AltKm, La, Lb, Lod, MapUV, MidBillow);
+	const float highD = AerosHighDensity(P, AltKm, Lb, Lod, MapUV);
+	// Avoid all turbulent shape reads in empty air and ice-only columns.
+	// Keep the full path wherever a storm grid, shelf, rain or vortex can contribute.
+	bool LowBand = cover > 0.001 && AltKm >= baseKm - 0.15 && AltKm <= topKm + 0.1;
+	// Keep the coarse precipitation shadow in the grid. The fine streaks
+	// are camera-only so shader compilation removes them from all light rays.
+	bool FallColumn = ViewRay && CloudPreview == 0u && AltKm < baseKm + 0.1 && (Wx.a > 0.001 || Wx.r > 0.42);
+	float4 FallData = 0.0;
+	[branch] if (FallColumn) FallData = FallMap.SampleLevel(DataSampler, MapUV, 0);
+	FallColumn = FallColumn && (Wx.a > 0.001 || FallData.r > 0.03 || FallData.a > 0.0);
+	if (VoxIn <= 0.001 && !LowBand && !FallColumn && Wx.a < 0.001 && gust < 0.001 && anvilCv < 0.001 &&
+		TornadoDens <= 0.0 && StormWallDens <= 0.0)
+	{
+		Out.Density = max(midD, highD);
+		Out.Puff = midD > highD ? MidBillow : 0.0;
+		Out.LayerKind = highD > midD ? 2u : 1u;
+		Out.Height = highD > midD ? 0.78 + 0.22 * saturate(AltKm - Lb.g * 16.0) :
+			saturate((AltKm - La.g * 10.0) / max((Lb.a - La.g) * 10.0, 0.25));
+		return Out;
+	}
 
 	// Smooth shape noises (warps and lobes): texels of ~260 m and more (a warp driven by fine detail
 	// glitters). The box-filtered mips lose contrast, so it is stretched back around the mean.
@@ -613,42 +862,18 @@ FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
 	const float N = saturate(0.5 + (ShapeNoise.SampleLevel(NoiseSampler, P / 6.0, ShapeMip).r - 0.5) * 1.6);
 	const float W = saturate(0.5 + (ShapeNoise.SampleLevel(NoiseSampler, P / 9.0 + float3(0.37, 0.11, 0.53), ShapeMip).r - 0.5) * 1.6);
 
-	// Bubbles: Worley 375 / 190 / 95 m (3 km tiles), each octave fading to its mean with distance: the
-	// size of a cumulus's billows (750 m ones made clay-like lumps). The sun's march reads 2 octaves, so
-	// the billows get their own shadows.
-	const float3 B3 = ShapeNoise.SampleLevel(NoiseSampler, P / 3.0, Lod * 0.5).gba;
-	const float BubblesRaw = (AerosCloudOctave(B3.x, Octaves, 0.0) * 0.5
-		+ AerosCloudOctave(B3.y, Octaves, 1.0) * 0.35
-		+ AerosCloudOctave(B3.z, Octaves, 2.0) * 0.15);
-	const float bubbles = saturate(0.5 + (BubblesRaw - 0.5) * 1.9);   // the weighted sum is narrower than one channel
-
-	// Fine detail near the camera only: Worley 125 / 62 m (1 km tiles), fully on under ~1.4 km, gone by
-	// ~2.8 km (Octaves 4 -> 3). Mean-zero, and strongest on thin parts, so it sculpts the edges without
-	// changing the average density (no flicker in the mean).
-	const float FineK = saturate(Octaves - 3.0);
-	float FineMod = 0.0;
-	if (FineK > 0.0)
-	{
-		const float2 Fine = DetailNoise.SampleLevel(NoiseSampler, P, 0).gb;
-		FineMod = (dot(Fine, float2(0.6, 0.4)) - 0.5) * FineK;
-	}
-
-	// Erosion (Worley fbm, 4 km tiles) and ice fibres (16 x 16 x 3 km tiles).
+	// Broad erosion and ice fibres. Finer relief is sampled at cloud edges.
 	const float E = AerosCloudOctave(DetailNoise.SampleLevel(NoiseSampler, P / 4.0, 0).a, Octaves, 1.0);
 	const float fib = DetailNoise.SampleLevel(NoiseSampler, P * float3(1.0 / 16.0, 1.0 / 16.0, 1.0 / 3.0), 0).r;
 
-	// Detail erosion (Nubis): a Worley fbm of 300 / 150 / 75 m carving the soft skin of convective clouds,
-	// billows on top (the bumps survive), wisps at the base (the bumps are eaten). It sets the outline: the
-	// skin was smooth, and the clouds read as clay or cotton. Fades out by ~10 km (Octaves 1.5).
-	// Sampled only in a cloud's skin (0 < density < 1): not in clear air nor in a solid core.
-	const float DetailK = saturate(Octaves - 1.5);
-	float DetailFbm = -1.0;
+	const float DetailK = saturate(Octaves - 1.2);
 	const float lowFbm = N;
 	const float warpY  = W;
 	const float h       = saturate((AltKm - baseKm) / (topKm - baseKm));
-	const float highMod = lerp(E, 1.0 - E, saturate(h * 3.0));   // wispy base, billowy top
+	const float3 SurfaceP = P + (float3(N, W, E) - 0.5) * 0.14;
 
-	// --- 2D cumulus field: 1.1 km cells, one cloud per cell with probability = cover.
+	// Cumulus clusters share a condensation level. Horizontal placement and
+	// depth are independent of the detail noise and camera distance.
 	const float towerK  = smoothstep(0.3, 0.7, conv);
 	const float lowForm = La.a;                                   // 0 St, 0.5 Sc, 1 Cu
 	const float cuK     = max(smoothstep(0.6, 0.9, lowForm), towerK);
@@ -660,7 +885,7 @@ FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
 	float shape = -1.0;   // 1 at a cloud centre, 0 on its outline, < 0 outside
 	if (cover > 1e-3 && cuK > 0.0 && AltKm >= baseKm && AltKm <= baseKm + cuDepth)
 	{
-		const float2 q = P.xy / 1.1 + float2(lowFbm - 0.5, warpY - 0.5) * 0.6;
+		const float2 q = P.xy / 2.15 + float2(lowFbm - 0.5, warpY - 0.5) * 0.14;
 		const float2 qi = floor(q);
 		[unroll] for (int j = -1; j <= 1; j++)
 		{
@@ -669,48 +894,64 @@ FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
 				const float2 c = qi + float2(i, j);
 				const float3 r = frac(sin(float3(dot(c, float2(127.1, 311.7)), dot(c, float2(269.5, 183.3)), dot(c, float2(419.2, 371.9)))) * 43758.5453);
 				const float grow = saturate((cover * 1.1 - r.z) / 0.12);
-				float topCell = baseKm + cuDepth * (0.45 + 0.55 * frac(r.y * 7.13)) * (0.35 + 0.65 * grow);
-				topCell -= (topCell - baseKm) * 0.4 * (1.0 - bubbles);
-				if (grow > 0.0 && AltKm <= topCell)
-				{
-					const float hc = saturate((AltKm - baseKm) / max(topCell - baseKm, 0.1));
-					// Narrowing upward (cauliflower top, not a dome on a cylinder), outline bulged by the lobes
-					const float side = sqrt(saturate(1.0 - hc * hc)) * (0.6 + 0.8 * Lobe) * (0.75 + 0.25 * smoothstep(0.0, 0.2, hc));
-					const float2 center = c + 0.2 + 0.6 * r.xy;
-					float radius = ((0.3 + 0.35 * cover) * (0.7 + 0.6 * r.x) * side + updraft * 0.4) * grow;
-					radius *= lerp(1.0, 0.75 + 0.5 * lowFbm, towerK);
-					shape = max(shape, 1.0 - length(q - center) / max(radius, 0.01));
-				}
+				if (grow <= 0.0) continue;
+				float depth = cuDepth * (0.53 + 0.47 * frac(r.y * 7.13)) * (0.4 + 0.6 * grow);
+				float hc = (AltKm - baseKm) / max(depth, 0.05);
+				if (hc > 1.0) continue;
+
+				float2 center = c + 0.23 + 0.54 * r.xy;
+				float2 offset = q - center - hc * hc * (r.yx - 0.5) * 0.19;
+				float angle = 6.2831853 * frac(r.x * 13.41);
+				float2 axis = float2(cos(angle), sin(angle));
+				float width = min(0.56, (0.34 + 0.24 * cover + 0.1 * updraft) * (0.84 + 0.32 * r.y)) * grow;
+				float2 local = float2(dot(offset, axis), dot(offset, float2(-axis.y, axis.x))) / max(width, 0.01);
+				// Wide skirt, then three overlapping updrafts of different heights.
+				// Use distance to the envelope so erosion cannot hollow out the core.
+				float2 foot = local * float2(0.79, 1.09);
+				float skirt = 1.0 - length(float3(foot, (hc - 0.13) * 2.45));
+				float2 core = (local - float2(0.1, 0.07)) * float2(1.37, 1.52);
+				float mainDome = 1.0 - length(float3(core, max(hc - 0.47, 0.0) / 0.53));
+				float2 flank = local + float2(0.62, 0.13);
+				float left = 1.0 - length(float3(flank * 1.84, max(hc - 0.29, 0.0) / (0.28 + r.x * 0.28)));
+				float2 spur = local - float2(0.79, -0.14);
+				float right = 1.0 - length(float3(spur * 2.24, max(hc - 0.22, 0.0) / (0.24 + r.y * 0.31)));
+				float cluster = max(max(skirt, mainDome), max(left, right) * 0.78);
+				shape = max(shape, min(cluster, (1.0 - hc) * 2.6));
 			}
 		}
 	}
 
-	// Nubis-style carving on a solid core; far away the field melts into a soft coverage.
-	const float baseCut = saturate((AltKm - baseKm) / 0.08);
-	// The outline itself is billowed: the cell's round profile eaten by a Perlin-Worley noise (300-600 m
-	// bulges), then a wide band where the bubbles set the surface (a round, solid cell gave smooth domes)
-	const float PWOutline = shape > -0.6 ? ShapeNoise.SampleLevel(NoiseSampler, P / 2.5 + float3(0.43, 0.29, 0.71), Lod * 0.5).r : 0.5;
-	float cv = saturate((shape - (1.0 - PWOutline) * 0.35) * 1.4 + 0.35) * baseCut;
-	const float farK = smoothstep(30.0, 70.0, DistKm);
-	const float cvFar = saturate(cover * 1.4 - (1.0 - lowFbm) * 0.6) * baseCut * step(AltKm, baseKm + cuDepth);
-	cv = lerp(cv, cvFar, farK);
-	// Less of a solid core (it made cotton balls): the bubbles carve deeper, the core only keeps the
-	// middle of a cloud from flickering
-	// Crisp billowed surface on the upper cloud (steep density ramp), soft ragged base
-	float cloud = saturate((bubbles - (1.0 - cv) * 1.25 - highMod * 0.3) * lerp(1.8, 3.0, saturate(h * 1.5)) + cv * 0.4 - 0.1);
-	cloud *= lerp(smoothstep(0.25, 0.45, cv), saturate(cv * 2.0), farK);
-	cloud = saturate(cloud + FineMod * 0.6 * saturate(1.5 - cloud * 1.5) * step(1e-3, cloud));
+	// Large, coherent heads with progressively smaller scallops on exposed edges.
+	// At the base a shallow, mottled transition keeps the underside continuous.
+	float baseCut = smoothstep(0.0, 0.077, AltKm - baseKm + (E - 0.5) * 0.082 + (Lobe - 0.5) * 0.048);
+	float farK = smoothstep(35.0, 75.0, DistKm);
+	float cloud = 0.0;
+	if (cuK > 0.0 && shape > -0.35)
 	{
-		const float hb = saturate((AltKm - baseKm) / max(cuDepth, 0.25));
-		if (DetailK > 0.0 && cloud > 0.0 && cloud < 1.0)
+		float head = smoothstep(0.04, 0.42, h);
+		// Rising eddies move through the envelope; the base stays at the LCL.
+		float3 Heads = ShapeNoise.SampleLevel(NoiseSampler, SurfaceP / 3.3 - float3(0, 0, LiftPhase), 0.15 + Lod * 0.38).gba;
+		float relief = dot(Heads - 0.5, float3(0.31, 0.2, 0.115)) + (Lobe - 0.5) * 0.22;
+		float surface = shape - 0.085 + relief * lerp(0.64, 1.0, head);
+		// Near the lifting condensation level, scallop the underside without
+		// turning intermediate density variations into holes higher up.
+		float underside = smoothstep(0.0, 0.105, AltKm - baseKm + relief * 0.32 + (E - 0.5) * 0.09);
+		baseCut = lerp(underside, baseCut, head);
+		if (surface > -0.15 && surface < 0.36 && DetailK > 0.0)
 		{
-			const float3 D3 = DetailNoise.SampleLevel(NoiseSampler, P / 1.2, Lod * 0.5).gba;
-			DetailFbm = D3.x * 0.625 + D3.y * 0.25 + D3.z * 0.125;
-			const float Er = lerp(DetailFbm, 1.0 - DetailFbm, saturate(hb * 5.0)) * 0.45 * DetailK;
-			cloud = saturate((cloud - Er) / max(1.0 - Er, 0.1));
+			float3 D = DetailNoise.SampleLevel(NoiseSampler, SurfaceP / 0.52 - float3(0, 0, 8.0 * LiftPhase), Lod * 0.36).rgb;
+			surface += dot(D - 0.5, float3(0.13, 0.085, 0.04)) * DetailK;
+			if (Octaves > 3.0 && surface > -0.07 && surface < 0.18)
+			{
+				float Wisps = DetailNoise.SampleLevel(NoiseSampler, SurfaceP / 0.21 - float3(0, 0, 17.0 * LiftPhase), 0.45).a;
+				surface += (Wisps - 0.5) * 0.067 * (Octaves - 3.0);
+			}
 		}
+		cloud = smoothstep(-0.035, lerp(0.24, 0.11, head), surface) * baseCut;
+		cloud *= lerp(0.52, 0.96, head) * (0.84 + 0.32 * E);
 	}
-	cloud *= cuK;
+	float cvFar = saturate(cover * 1.4 - (1.0 - lowFbm) * 0.6) * baseCut * step(AltKm, baseKm + cuDepth);
+	cloud = lerp(cloud, cvFar, farK) * cuK;
 	const float cumulusD = cloud;
 
 	// --- Low sheets: stratus (form 0, a uniform grey layer with a ragged base), stratocumulus (0.5, a layer
@@ -718,76 +959,195 @@ FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
 	if (cuK < 1.0 && cover > 1e-3 && AltKm >= baseKm - 0.15 && AltKm <= topKm + 0.1)
 	{
 		const float hs = saturate((AltKm - baseKm) / max(topKm - baseKm, 0.2));
-		const float Rag = (lowFbm - 0.5) * 0.25;   // ragged base and top (+-120 m)
-		const float Layer = smoothstep(-0.05, 0.12, AltKm - baseKm - Rag) * (1.0 - smoothstep(0.8, 1.0, hs + Rag));
-		const float ScCells = ShapeNoise.SampleLevel(NoiseSampler, float3(P.xy / 12.0, P.z / 3.0), ShapeMip - 1.0).g;
-		const float ScK = saturate(1.0 - abs(lowForm - 0.5) * 4.0);   // 1 at Sc, 0 at St and Cu
-		const float StSheet = saturate(cover * 1.3 - (1.0 - lowFbm) * 0.35);
-		const float ScSheet = saturate((ScCells * 0.75 + lowFbm * 0.35) - (1.05 - cover * 0.9)) * 2.5;
-		const float Sheet = Layer * lerp(StSheet * 0.35, ScSheet * 0.5, ScK);
+		float ScK = smoothstep(0.08, 0.5, lowForm);
+		float2 Rolls = float2(dot(P.xy, HighWindDir), dot(P.xy, float2(-HighWindDir.y, HighWindDir.x)));
+		Rolls += float2(W, N) * 0.75;
+		float2 Cells = ShapeNoise.SampleLevel(NoiseSampler, float3(Rolls / float2(15.0, 8.0), 0.42), ShapeMip - 1.0).gb;
+		float Field = 0.65 * Cells.x + 0.23 * Cells.y + 0.12 * lowFbm;
+		float3 Fold = ShapeNoise.SampleLevel(NoiseSampler, float3(Rolls / float2(3.9, 2.4), P.z / 2.2), 0.38 + Lod * 0.4).rgb;
+		float Grain = dot(Fold - 0.5, float3(0.33, 0.18, 0.105));
+		if (DetailK > 0.0)
+		{
+			float3 Ripples = DetailNoise.SampleLevel(NoiseSampler, P / float3(1.25, 0.94, 0.63), Lod * 0.4).rgb;
+			Grain += dot(Ripples - 0.5, float3(0.17, 0.09, 0.055)) * DetailK;
+		}
+		float Rain = saturate(Wx.a * 2.7);
+		float Rag = (lowFbm - 0.5) * 0.22 + (E - 0.5) * 0.09 + Grain * (0.32 + Rain * 0.36);
+		float Layer = smoothstep(-0.04, 0.11, AltKm - baseKm - Rag) * (1.0 - smoothstep(0.74, 1.0, hs + Grain * 0.21));
+		float StSheet = smoothstep(0.0, 0.48, cover + 0.58 * (lowFbm - 0.5) + Grain - 0.16);
+		float Fractus = (1.0 - smoothstep(0.3, 0.58, cover)) * (1.0 - Rain);
+		StSheet *= lerp(1.0, smoothstep(0.31, 0.68, Field + Grain + (E - 0.5) * 0.35), Fractus);
+		float ScSheet = smoothstep(0.0, 0.24, Field + Grain - (0.89 - cover * 0.71) - 0.52 * hs * hs);
+		float Sheet = Layer * lerp(StSheet * lerp(0.085, 0.28, Rain) * (0.78 + 0.44 * Fold.r), ScSheet * 0.37, ScK);
 		cloud = max(cloud, Sheet * (1.0 - cuK));
 	}
 
-	// --- Middle and high layers
-	const float midD = AerosMidDensity(P, AltKm, La, Lb, Lod);
-	const float highD = AerosHighDensity(P, AltKm, Lb, Lod);
-
-	// --- 2D anvil: flat top at the tropopause, ragged base and edges.
-	const float anvilBase = 12.4 - (0.5 + 2.0 * anvilCv) * (0.75 + 0.5 * lowFbm);
-	const float anvilBand = saturate((AltKm - anvilBase) / 0.6) * saturate((12.4 - AltKm) / 0.25);
+	// Rounded, hanging mamma. A horizontal slice keeps the bottom of each
+	// pouch attached to its parent, with a second scale breaking repetition.
+	float Pouches = 0.0;
+	float PocketLight = 0.0;
+	if (anvilCv > 0.12 && AltKm > 7.5 && AltKm < 12.4)
+	{
+		float2 PocketUV = P.xy + 0.24 * (float2(N,W) - 0.5);
+		float2 Lobes = ShapeNoise.SampleLevel(NoiseSampler, float3(PocketUV / 8.6, 0.39), 0.47 + Lod * 0.3).gb;
+		float D = 1.0 - dot(Lobes, float2(0.91, 0.09));
+		Pouches = smoothstep(0.12, 0.7, anvilCv) * sqrt(saturate(1.0 - 3.1 * D * D)) * (0.64 + 0.55 * W);
+		// Side exposure: a neighbouring pendant screens the horizon light.
+		float Neighbour = ShapeNoise.SampleLevel(NoiseSampler, float3(PocketUV / 8.6 + 0.043 * HighWindDir, 0.39), 0.47 + Lod * 0.3).g;
+		PocketLight = saturate(0.32 + (Lobes.x - Neighbour) * 1.6 + (Lobes.y - 0.5) * 0.22);
+	}
+	const float anvilBase = 12.4 - (0.5 + 2.0 * anvilCv) * (0.75 + 0.5 * lowFbm) - 0.65 * Pouches;
+	const float anvilBand = smoothstep(0.0, 0.36, AltKm - anvilBase + 0.12 * (E - 0.5)) * saturate((12.4 - AltKm) / 0.25);
 	const float anvil = anvilBand * saturate((anvilCv * 1.5 - (1.0 - lowFbm) * 0.6 - (1.0 - fib) * 0.35) * 2.0);
 
-	// --- Shelf cloud: layered wedge between 0.4 and 1.9 km along the gust front.
-	const float shelfBand = saturate((AltKm - 0.45) / 0.08) * saturate((1.9 - AltKm) / 0.6);
-	const float layers = 0.6 + 0.4 * sin(AltKm * 38.0 + lowFbm * 5.0);
-	const float shelf = gust * shelfBand * layers * saturate(lowFbm * 1.5 - 0.2);
+	// Broken, sloping shelf along the gust front.
+	float shelf = 0.0;
+	if (gust > 0.001 && AltKm > 0.28 && AltKm < 2.1)
+	{
+		float3 Scud = ShapeNoise.SampleLevel(NoiseSampler, P / float3(5.0, 4.0, 1.9), 0.5 + Lod * 0.43).rgb;
+		float Edge = dot(Scud - 0.5, float3(0.34, 0.23, 0.13));
+		float Level = AltKm + Edge * 0.54 + 0.42 * (gust - 0.5);
+		float Band = smoothstep(0.47, 0.81, Level) * (1.0 - smoothstep(1.22, 1.84, Level));
+		shelf = gust * Band * smoothstep(0.16, 0.76, lowFbm + Edge + 0.13 * sin(Level * 16.0 + N * 4.0));
+	}
 
-	// --- Voxel grid, read through a smooth domain warp (+-0.8 km), and a vertical warp aloft
-	// (+-0.5 / +-0.2 km above 6-9 km: the anvil top swells instead of being a flat plate).
+	// Limit deformation of the glaciated outflow, especially at the top.
+
 	float vox = 0.0;
 	float voxRaw = 0.0;
 	float voxDark = 0.0;
 	if (VoxIn > 1e-3)
 	{
 		const float2 WarpC = float2(N, W) - 0.5;
-		const float2 WarpCm = WarpC * 160000.0;
-		const float AltWarped = AltKm + dot(WarpC, float2(1.0, 0.4)) * saturate((AltKm - 6.0) / 3.0);
+		float Glaciation = smoothstep(7.6, 11.6, AltKm);
+		const float2 WarpCm = WarpC * lerp(103000.0, 48000.0, Glaciation);
+		// Restrict vertical displacement to the underside of the simulated anvil.
+		float Under = smoothstep(7.5, 8.6, AltKm) * (1.0 - smoothstep(10.6, 12.0, AltKm));
+		const float AltWarped = AltKm + dot(WarpC, float2(0.54, 0.24)) * smoothstep(1.0, 3.0, AltKm)
+			* (1.0 - 0.78 * Glaciation) + Under * 0.38 * Pouches;
 		const float3 UVWPrev = AerosCloudVoxelUVW(XYCm + WarpCm, AltWarped, RectPrevCm);
 		const float4 VC = VolumeCur.SampleLevel(DataSampler, AerosCloudVoxelUVW(XYCm + WarpCm, AltWarped, RectCurCm), 0);
-		float4 VP = VolumePrev.SampleLevel(DataSampler, UVWPrev, 0);
+		float4 VP = VC;
+		[branch] if (VolumeBlend < 1.0) VP = VolumePrev.SampleLevel(DataSampler, UVWPrev, 0);
 		// The previous grid may be centred elsewhere: outside it the clamp sampler would extrude
 		// its border into straight walls, so blend from the current grid only there.
 		const float2 PrevEdge = abs(UVWPrev.xy - 0.5) * 2.0;
 		VP = lerp(VP, VC, smoothstep(0.95, 1.0, max(PrevEdge.x, PrevEdge.y)));
 		voxRaw = lerp(VP.r, VC.r, VolumeBlend);
 		voxDark = lerp(VP.g, VC.g, VolumeBlend);
-		const float iceK = smoothstep(9.0, 11.5, AltKm);
-		const float voxCv = saturate(voxRaw * 2.0);
-		float voxCu = saturate((bubbles - (1.0 - voxCv) * 1.2 - highMod * 0.1) * 2.0 + voxCv * 0.6 - 0.1);
-		voxCu *= smoothstep(0.15, 0.35, voxCv);
-		voxCu = saturate(voxCu + FineMod * 0.3 * saturate(1.5 - voxCu * 1.5) * step(1e-3, voxCu));
-		if (DetailK > 0.0 && voxCu > 0.0 && voxCu < 1.0)   // billowed storm towers too
+		// Treat voxel density as a broad envelope. Small scale eddies displace
+		// its boundary instead of modulating the opacity of a solid cylinder.
+		if (voxRaw > 0.035)
 		{
-			if (DetailFbm < 0.0)
+			float IceK = smoothstep(9.2, 11.6, AltKm);
+			float Surface = voxRaw - 0.30 + (Lobe - 0.5) * 0.24 + (N - 0.5) * 0.13;
+			if (voxRaw < 0.82 && IceK < 1.0)
 			{
-				const float3 D3 = DetailNoise.SampleLevel(NoiseSampler, P / 1.2, Lod * 0.5).gba;
-				DetailFbm = D3.x * 0.625 + D3.y * 0.25 + D3.z * 0.125;
+				float3 Rise = float3(0, 0, LiftPhase);
+				float3 Heads = ShapeNoise.SampleLevel(NoiseSampler, SurfaceP / float3(5.1, 5.1, 6.4) - Rise, 0.15 + Lod * 0.33).gba;
+				float Boundary = smoothstep(0.06, 0.28, voxRaw) * (1.0 - smoothstep(0.5, 0.82, voxRaw));
+				Surface += Boundary * dot(Heads - 0.5, float3(0.48, 0.28, 0.15));
+				if (Surface > -0.29 && Surface < 0.36)
+				{
+					float3 Eddy = (Heads.gbr - 0.5) * 0.19;
+					float3 Curls = ShapeNoise.SampleLevel(NoiseSampler, SurfaceP / 1.86 + Eddy - 3.0 * Rise, 0.08 + Lod * 0.36).gba;
+					Surface += Boundary * dot(Curls - 0.5, float3(0.21, 0.13, 0.07));
+					if (DetailK > 0.0 && abs(Surface) < 0.21)
+					{
+						float3 Fray = DetailNoise.SampleLevel(NoiseSampler, SurfaceP / 0.69 + (Curls - 0.5) * 0.22 - 8.0 * Rise, 0.37 * Lod).rgb;
+						float Erode = saturate(0.58 - Fray.r) * (0.18 + 0.12 * Curls.b);
+						Surface += Boundary * DetailK * (dot(Fray - 0.5, float3(0.14, 0.10, 0.07)) - Erode);
+					}
+				}
 			}
-			const float Er = (1.0 - DetailFbm) * 0.45 * DetailK;
-			voxCu = saturate((voxCu - Er) / max(1.0 - Er, 0.1));
+			vox = smoothstep(-0.02, 0.215, Surface) * smoothstep(0.035, 0.18, voxRaw);
+			if (IceK > 0.0)
+			{
+				float2 IceUV = float2(dot(P.xy, HighWindDir), dot(P.xy, float2(-HighWindDir.y, HighWindDir.x)));
+				float3 Veil = ShapeNoise.SampleLevel(NoiseSampler, float3(IceUV / float2(25.0, 5.0), P.z / 2.8), 0.42 + Lod * 0.36).rgb;
+				float Plume = dot(Veil - 0.5, float3(0.34, 0.23, 0.13)) + (fib - 0.5) * 0.17;
+				// Glaciated outflow shears into curved fibres at the thin edge.
+				// Leave the dense, penetrating crown intact.
+				[branch] if (voxRaw < 0.72 && DetailK > 0.0)
+				{
+					float2 Ribbon = IceUV + float2(2.6 * (P.z - 10.0), 0.74 * (Veil.g - 0.5));
+					float3 Threads = DetailNoise.SampleLevel(NoiseSampler, float3(Ribbon / float2(9.8,1.32), P.z / 1.85), 0.32 + Lod * 0.48).rgb;
+					Plume += dot(Threads - 0.5, float3(0.24,0.11,0.07)) * (1.0 - smoothstep(0.36,0.72,voxRaw)) * DetailK;
+				}
+				float Ice = smoothstep(0.11, 0.55, voxRaw + Plume) * smoothstep(0.035, 0.24, voxRaw);
+				vox = lerp(vox, Ice * (0.32 + 0.48 * Veil.r), IceK);
+			}
 		}
-		const float voxIce = saturate((voxRaw - (1.0 - lowFbm) * 0.2 - (1.0 - fib) * 0.12) * 2.5);
-		vox = lerp(voxCu, voxIce, iceK);
-		if (NumStorms > 0u)
+		if (vox > 0.0 && NumStorms > 0u)
 		{
 			vox *= AerosStormStriation(PosKm, DistKm);
 		}
 	}
 
-	// --- Rain below the cloud base: a thin grey veil.
+	// Rain shafts: curved wind drift and fine streaks only inside the rain volume.
 	const float voxRainAmt = voxDark * (1.0 - saturate(voxRaw * 8.0));
 	const float rainBelow = 1.0 - smoothstep(baseKm - 0.1, baseKm + 0.1, AltKm);
-	const float rainVeil = lerp(saturate(Wx.a * 1.2) * rainBelow, voxRainAmt, VoxIn) * (0.55 + 0.45 * lowFbm) * 0.004;
+	float Curtain = 0.55 + 0.45 * lowFbm;
+	if (voxRainAmt * VoxIn > 0.01)
+	{
+		float2 Fall = P.xy - (0.18 + 0.085 * min(AltKm, 3.0)) * AltKm * HighWindDir;
+		float Streak = ShapeNoise.SampleLevel(NoiseSampler, float3(Fall / 3.6, P.z / 16.0), 0.65 + Lod * 0.37).r;
+		float Fines = ShapeNoise.SampleLevel(NoiseSampler, float3(Fall / 0.88, P.z / 8.0), 0.55 + Lod * 0.58).r;
+		float Shaft = smoothstep(0.18, 0.78, Streak + 0.35 * (Fines - 0.5));
+		Curtain *= lerp(1.0, 0.28 + 1.95 * Shaft, smoothstep(0.01, 0.28, voxRainAmt * VoxIn));
+	}
+	float RainAmount = lerp(saturate(Wx.a * 1.2) * rainBelow, voxRainAmt, VoxIn);
+	float HailShaft = 0.0;
+	// Fall streaks from a dry cloud base evaporate at variable heights.
+	// Keep measured surface rain and hail reaching terrain. Only evaluate
+	// the extra texture in likely precipitation columns, never clear sky.
+	[branch] if (FallColumn)
+	{
+		float GroundKm = FallData.b * 8.0;
+		float Depth = max(baseKm - GroundKm, 0.15);
+		float Above = saturate((AltKm - GroundKm) / Depth);
+		float Dry = (1.0 - smoothstep(0.36, 0.78, FallData.g)) * smoothstep(0.45, 1.65, Depth);
+		// Reflectivity at the ground can be zero precisely when virga is
+		// strongest. Use the water lost aloft from the simulation instead.
+		float Loss = FallData.a;
+		float Hail = smoothstep(0.03,0.48,FallData.r);
+		float2 FallXY = P.xy - HighWindDir * (1.0 - Above) * Depth * (0.12 + 0.22 * (1.0 - Above));
+		float2 RainUV = float2(dot(FallXY, HighWindDir), dot(FallXY, float2(-HighWindDir.y, HighWindDir.x)));
+		float3 Streams = ShapeNoise.SampleLevel(NoiseSampler, float3(RainUV / float2(5.5,2.4), P.z / 12.0 + LiftPhase * 3.0), 0.7 + 0.4 * Lod).rgb;
+		float Bands = smoothstep(0.23,0.78, dot(Streams, float3(0.52,0.32,0.16)) + 0.27 * (W - 0.5));
+		float Stop = 0.04 + Dry * (0.22 + 0.46 * Streams.g);
+		float Survive = smoothstep(Stop, Stop + 0.28, Above);
+		float Virga = Loss * 0.4 * rainBelow * Survive * smoothstep(0.12,0.72,Bands);
+		// Shape the existing volumetric evaporation profile, preserving
+		// the portion of the column that reaches the surface.
+		float SurfaceRain = min(RainAmount, Wx.a * 1.2);
+		RainAmount = lerp(RainAmount, SurfaceRain, (1.0 - Survive) * smoothstep(0.0,0.12,Loss));
+		RainAmount = max(RainAmount, Virga);
+		Curtain *= lerp(0.47, 1.46, Bands);
+		HailShaft = Hail * rainBelow * (0.32 + 0.68 * smoothstep(0.3,0.76,Streams.b + 0.2 * (E - 0.5)));
+	}
+	// Inflow sweeps falling water into asymmetric bands. Open a broken
+	// slot near the core while preserving the rain-wrapped outer flank.
+	[branch] if (ViewRay && NumTornadoes > 0u && RainAmount > 0.001 && AltKm < baseKm + 0.1)
+	{
+		for (uint j = 0; j < NumTornadoes; ++j)
+		{
+			float H = AltKm - TornadoA[j].z;
+			if (H < 0.0 || H > TornadoA[j].w) continue;
+			float2 R = PosKm.xy - AerosTornadoAxis(j,H);
+			float Radius = clamp(10.0 * TornadoC[j].w, 0.55, 2.2);
+			float x = length(R) / Radius;
+			if (x > 1.0) continue;
+			float2 Spin;
+			sincos(TornadoE[j].w + 4.0*x, Spin.y, Spin.x);
+			float Phase = dot(R, Spin) / max(x * Radius,0.002);
+			float Wrap = smoothstep(-0.2,0.87,Phase + 0.5 * (N - 0.5));
+			float Band = lerp(0.24,1.25,Wrap) * smoothstep(0.04,0.47,x);
+			Curtain *= lerp(1.0,Band,TornadoF[j].x * (1.0 - smoothstep(0.7,1.0,H/max(TornadoA[j].w,0.05))) * (1.0 - smoothstep(0.54,1.0,x)));
+		}
+	}
+	float rainVeil = RainAmount * Curtain * lerp(0.0027,0.0044,smoothstep(0.35,0.92,RainAmount));
+	rainVeil += 0.0048 * HailShaft;
 
 	const float full2D = max(cloud, max(anvil, shelf * 0.9));
 	const float cumulusOnly = cloud * (1.0 - smoothstep(0.2, 0.4, conv));
@@ -796,6 +1156,13 @@ FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
 	const float rainDark = saturate(Wx.a * 1.2) * (1.0 - smoothstep(4.0, 7.0, AltKm));
 	float dark = lerp(rainDark, max(rainDark * 0.4, voxDark), VoxIn);
 	dark = lerp(dark, 1.0, saturate(rainVeil * 400.0 * (1.0 - saturate(density * 20.0))));
+	if (rainVeil > density && HailShaft > 0.0)
+	{
+		// More diffuse light escapes from the ice curtain than the rain core.
+		float IceShare = saturate(0.0048 * HailShaft / max(rainVeil, 1e-5));
+		dark *= 1.0 - 0.57 * IceShare;
+		Out.Tint = lerp(float3(1,1,1), float3(0.86,0.97,1.04), IceShare);
+	}
 	density = max(density, rainVeil);
 	if (StormWallDens > density)
 	{
@@ -811,7 +1178,71 @@ FAerosCloudSample AerosCloudDensity(float3 PosKm, float DistKm, float Octaves)
 
 	Out.Density = density;
 	Out.Puff = saturate(max(cumulusD, vox * VoxIn) / max(density, 1e-4));
+	if (density > 0.0)
+	{
+		if (rainVeil >= density && (VoxIn > 0.99 || FallColumn))
+		{
+			// A rain shaft lives below an opaque deck. Reuse its rain load
+			// for incident light instead of retracing the entire storm at every step.
+			Out.LayerKind = 5u;
+			Out.DeckOD = 3.0 + 26.0 * saturate(max(voxRainAmt, RainAmount)) + 4.0 * HailShaft;
+		}
+		else if (highD >= density) Out.LayerKind = 2u;
+		else if (lowForm < 0.12 && cover > 0.69 && cuK == 0.0 && AltKm < topKm &&
+			(cloud >= density || rainVeil >= density) && TornadoDens <= 0.0 && StormWallDens <= 0.0)
+		{
+			// A smooth overcast column has a reliable thickness. Integrate the
+			// overhead sheet locally instead of tracing it again for every rain sample.
+			Out.LayerKind = 3u;
+			float Path = max(0.0, topKm - max(baseKm, AltKm));
+			float Mean = lerp(0.085, 0.28, saturate(Wx.a * 2.7));
+			Out.DeckOD = Path * 62.0 * lerp(Mean, cloud, 0.28) * (0.58 + 0.82 * N);
+		}
+		else if (midD >= density || (cloud >= density && cloud > cumulusD)) Out.LayerKind = 1u;
+	}
+	if (midD >= density && midD > 0.0) Out.Puff = MidBillow;
+	else if (cloud > cumulusD && cloud >= density && cuK < 1.0)
+		Out.Puff = 0.74 * smoothstep(0.08, 0.5, lowForm);
 	Out.Dark = dark;
+	// Each layer receives ambient light relative to its own base and top.
 	Out.Height = h;
+	// The fair-weather layer often ends several km below the storm.
+	// Keep the shaded lower flanks below the bright glaciated crown.
+	if (vox > 0.0 && vox >= density && VoxIn > 0.0)
+	{
+		Out.LayerKind = 4u;
+		Out.Height = lerp(h, 0.09 + 0.91 * smoothstep(1.1, 10.7, AltKm), VoxIn);
+	}
+	if (anvil > 0.0 && anvil >= density)
+		Out.Height = saturate(0.05 + 0.41 * Pouches + 0.53 * PocketLight + 0.24 * (AltKm - anvilBase));
+	if (midD >= density && midD > 0.0)
+		Out.Height = saturate((AltKm - La.g * 10.0) / max((Lb.a - La.g) * 10.0, 0.25));
+	if (highD >= density && highD > 0.0)
+		Out.Height = 0.78 + 0.22 * saturate(AltKm - Lb.g * 16.0);
+	// Wall scud receives its distant shadows from the parent storm grid.
+	if (density > 0.0 && max(StormWallDens, TornadoDens) >= density && VoxIn > 0.99)
+		Out.LayerKind = 6u;
+	if (TornadoDens >= density && TornadoDens > 0.0)
+		Out.Height = 0.16;
+	// Small, wind-advected extinction variations inside the volume. This
+	// leaves the condensation boundary and the cumulus silhouette intact.
+	[branch] if (DistKm < 1.25 && Octaves > 3.0 && density > 0.008 && TornadoDens <= 0.0)
+	{
+		float3 Flow = P / float3(0.31, 0.27, 0.19) + 0.35 * (float3(W,N,E) - 0.5);
+		float3 Filaments = DetailNoise.SampleLevel(NoiseSampler, Flow - float3(0,0,9.0 * LiftPhase), 0.25).rgb;
+		float Grain = dot(Filaments - 0.5, float3(0.48,0.28,0.13));
+		// A second, finer scale only inside the first 220 metres. Fade along
+		// the ray so detail never switches on as the camera enters the deck.
+		[branch] if (DistKm < 0.22 && density > 0.06)
+		{
+			float3 Curl = DetailNoise.SampleLevel(NoiseSampler, Flow * 2.45 + 0.21 * Filaments - float3(0,0,13.0 * LiftPhase), 0.60).rgb;
+			Grain += dot(Curl - 0.5, float3(0.25,0.15,0.08)) * (1.0 - smoothstep(0.02,0.22,DistKm)) * smoothstep(0.06,0.2,density);
+		}
+		float Inside = smoothstep(0.008,0.12,density) * (1.0 - smoothstep(0.16,1.25,DistKm));
+		Out.Density *= 1.0 + Inside * Grain;
+		// Reuse the same eddies for diffuse self-shading in optically thick
+		// cloud. This changes neither the boundary nor the distant albedo.
+		Out.Tint *= 1.0 - 0.48 * Grain * Inside * smoothstep(0.18, 0.65, density);
+	}
 	return Out;
 }

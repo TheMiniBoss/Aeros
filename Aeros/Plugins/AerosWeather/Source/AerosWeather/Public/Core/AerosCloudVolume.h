@@ -43,6 +43,9 @@ public:
 	/** Nearest-voxel density (0-1) at a world location and altitude (km). 0 outside the grid. */
 	static float SampleDensity(const TArray<uint8>& RG8, const FAerosCloudVolumeDesc& Desc, const FVector& World, float AltKm);
 
+	/** Trilinear density at a world position (including altitude), or -1 outside the usable volume. */
+	static float DensityAt(const TArray<uint8>& RG8, const FAerosCloudVolumeDesc& Desc, const FVector& Position);
+
 	/** Same, darkness / rain channel (G): rain amount under the cloud base. */
 	static float SampleRain(const TArray<uint8>& RG8, const FAerosCloudVolumeDesc& Desc, const FVector& World, float AltKm);
 

@@ -129,6 +129,10 @@ public:
 
 	// ---- Audio -------------------------------------------------------------------
 
+	/** Synthesize rain and thunder when no corresponding sound asset is assigned. */
+	UPROPERTY(Config, EditAnywhere, Category = "Audio")
+	bool bProceduralWeatherAudio = true;
+
 	UPROPERTY(Config, EditAnywhere, Category = "Audio")
 	TSoftObjectPtr<USoundBase> RainLoopSound;
 

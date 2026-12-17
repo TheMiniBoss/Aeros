@@ -613,6 +613,15 @@ def create_ground_material(mpc):
     r0 = lerp(const(mat, 0.92, -600, 400), const(mat, 0.82, -600, 450), vm["G"], -450, 420)
     r1 = lerp(r0, const(mat, 0.65, -450, 500), vm["B"], -300, 450)
     r2 = lerp(r1, const(mat, 0.45, -300, 550), wet, -150, 450)
+    # Reuse the terrain noise to break standing water into patches away from rock.
+    if eal.does_asset_exist(NOISE_TEX):
+        hollows = binop(mat, unreal.MaterialExpressionMultiply, n1, const(mat, 0.42, -900, 1080), -700, 1080, a_out="R")
+        threshold = binop(mat, unreal.MaterialExpressionAdd, hollows, const(mat, 0.58, -700, 1190), -500, 1080)
+        excess = binop(mat, unreal.MaterialExpressionSubtract, wet, threshold, -330, 1080)
+        film = node(mat, unreal.MaterialExpressionSaturate, -80, 1080)
+        link(binop(mat, unreal.MaterialExpressionMultiply, excess, const(mat, 10.0, -330, 1190), -200, 1080), "", film, "")
+        pools = lerp(film, const(mat, 0.0, -80, 1190), vm["G"], 80, 1080)
+        r2 = lerp(r2, const(mat, 0.11, 80, 1220), pools, 200, 1000)
     r3 = lerp(r2, const(mat, 0.6, -150, 550), cover_a, 0, 450)
     mel.connect_material_property(r3, "", unreal.MaterialProperty.MP_ROUGHNESS)
     mel.connect_material_property(const(mat, 0.35, 0, 600), "", unreal.MaterialProperty.MP_SPECULAR)
@@ -673,6 +682,16 @@ def create_sea_material():
         link(binop(mat, unreal.MaterialExpressionDivide, depth, const(mat, 300000.0, -1150, 720), -1000, 650), "", fade, "")
         k = node(mat, unreal.MaterialExpressionLinearInterpolate, -750, 600)
         link(const(mat, 2.5, -900, 550), "", k, "A"); link(const(mat, 0.3, -900, 600), "", k, "B"); link(fade, "", k, "Alpha")
+        mpc = unreal.load_asset(MAT_DIR + "/MPC_AerosWeather")
+        if mpc:
+            wind = node(mat, unreal.MaterialExpressionCollectionParameter, -1220, 980, collection=mpc, parameter_name="AerosWindSpeed")
+            sea_state = node(mat, unreal.MaterialExpressionSaturate, -920, 980)
+            link(binop(mat, unreal.MaterialExpressionDivide, wind, const(mat, 21.0, -1220, 1070), -1060, 980), "", sea_state, "")
+            strength = node(mat, unreal.MaterialExpressionLinearInterpolate, -730, 960)
+            link(const(mat, 0.25, -920, 1100), "", strength, "A")
+            link(const(mat, 1.65, -920, 1200), "", strength, "B")
+            link(sea_state, "", strength, "Alpha")
+            k = binop(mat, unreal.MaterialExpressionMultiply, k, strength, -610, 800)
         gk = binop(mat, unreal.MaterialExpressionMultiply, g, k, -600, 300)
         nrm = node(mat, unreal.MaterialExpressionAppendVector, -450, 300)
         link(gk, "", nrm, "A"); link(const(mat, 1.0, -600, 400), "", nrm, "B")
@@ -976,4 +995,14 @@ def main():
     log("Open /AerosWeather/Maps/L_AerosDemo and press Play (or set GameMode Override = AerosDemoGameMode in any level).")
 
 
-main()
+if "AerosSeaOnly" in unreal.SystemLibrary.get_command_line():
+    unreal.AssetRegistryHelpers.get_asset_registry().scan_paths_synchronous([ROOT], True)
+    create_sea_material()
+elif "AerosGroundOnly" in unreal.SystemLibrary.get_command_line():
+    unreal.AssetRegistryHelpers.get_asset_registry().scan_paths_synchronous([ROOT], True)
+    collection = unreal.load_asset(MAT_DIR + "/MPC_AerosWeather")
+    if not collection:
+        raise RuntimeError("Missing Aeros material collection")
+    create_ground_material(collection)
+else:
+    main()

@@ -84,7 +84,7 @@ private:
 	void HandleHotkeys(APlayerController* PC);
 	void Notify(const FString& Message);
 	void FlyToNearestStorm();
-	void TeleportLookAt(const FVector& Location, const FVector& Target);
+	void TeleportLookAt(const FVector& Location, const FVector& Target, bool bWorldHeight = false);
 	void TickTour(float DeltaSeconds);
 	void WaitForShaders(bool bWait);
 	void BuildTour();

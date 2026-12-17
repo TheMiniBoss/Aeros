@@ -95,11 +95,34 @@ FColor AAerosWeatherRadar::PixelColor(const FAerosSnapshot& Snap, const FVector&
 	{
 		if (C->DBZ < 5.f && C->CloudWater < 0.05f) return FColor(0, 0, 0, 0);
 		// Radial velocity of the low-level flow: + away (red), - toward (green)
-		const FVector Wind = FAerosSnapshot::SimToWorldDir(C->U850, C->V850);
+		const float BeamRange = float(FVector::Dist2D(World, ScanCenter) * 1.e-5);
+		const float BeamM = 8.73f * BeamRange + 0.059f * BeamRange * BeamRange;
+		const float Blend = FMath::Clamp(BeamM / 1500.f, 0.f, 1.f);
+		const FVector Wind = FAerosSnapshot::SimToWorldDir(FMath::Lerp(C->Us,C->U850,Blend), FMath::Lerp(C->Vs,C->V850,Blend));
 		const FVector Dir = (World - ScanCenter).GetSafeNormal2D();
 		const float V = float(FVector::DotProduct(Wind, Dir));
 		const float T = FMath::Clamp(FMath::Abs(V) / 30.f, 0.f, 1.f);
 		return (V > 0.f ? FLinearColor(0.35f + 0.65f * T, 0.f, 0.f) : FLinearColor(0.f, 0.35f + 0.65f * T, 0.f)).ToFColor(true);
+	}
+	case EAerosRadarProduct::Rotation:
+	case EAerosRadarProduct::Outflow:
+	{
+		float X,Y;
+		if (!Snap.WorldToGrid(World,X,Y)) return FColor::Transparent;
+		const int32 I = FMath::FloorToInt(X), J = FMath::FloorToInt(Y);
+		const auto& L = Snap.At(I-1,J); const auto& R = Snap.At(I+1,J);
+		const auto& B = Snap.At(I,J-1); const auto& T = Snap.At(I,J+1);
+		const float Scale = 0.5f / Snap.Settings.CellSizeM();
+		if (Product == EAerosRadarProduct::Outflow)
+		{
+			const float Divergence = (R.Us - L.Us + T.Vs - B.Vs) * Scale;
+			const float Strength = FMath::Clamp(Divergence * 230.f, 0.f, 1.f);
+			return Strength < 0.1f ? FColor::Transparent : FLinearColor(Strength,Strength * Strength,0.06f).ToFColor(true);
+		}
+		const float Curl = (R.V850 - L.V850 - T.U850 + B.U850) * Scale;
+		const float Value = FMath::Clamp(FMath::Abs(Curl) * 300.f, 0.f, 1.f);
+		if (Value < 0.08f || C->DBZ < 5.f) return FColor::Transparent;
+		return (Curl > 0 ? FLinearColor(Value,0.03f,Value) : FLinearColor(0,Value,Value)).ToFColor(true);
 	}
 	case EAerosRadarProduct::PrecipType:
 	{
@@ -118,6 +141,9 @@ FColor AAerosWeatherRadar::PixelColor(const FAerosSnapshot& Snap, const FVector&
 	}
 	case EAerosRadarProduct::Hazards:
 	{
+		if (C->Fire > 0.02f) return FColor(255,90,0);
+		if (C->Slide > 0.12f) return FColor(155,76,36);
+		if (C->Smoke > 0.4f) return FColor(108,105,114);
 		if (C->bWater)
 		{
 			// Sea level anomaly: red = crest, blue = trough (tsunami, surge)

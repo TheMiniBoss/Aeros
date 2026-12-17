@@ -600,11 +600,13 @@ void FAerosSimulation::StepDynamics(float Dt)
 					C.Uo = Get(B, &FAerosCell::Uo); C.Vo = Get(B, &FAerosCell::Vo);
 					C.P = Get(B, &FAerosCell::P);   C.ColdPool = Get(B, &FAerosCell::ColdPool);
 					C.Dust = Get(B, &FAerosCell::Dust);
+					C.Smoke = Get(B, &FAerosCell::Smoke);
 				}
 				else
 				{
 					const FAerosCell& G0 = Background();
 					C.T = G0.T; C.Q = G0.Q; C.Us = G0.Us; C.Vs = G0.Vs; C.Uo = C.Vo = 0.f; C.P = 0.f; C.ColdPool = 0.f; C.Dust = 0.f;
+					C.Smoke = 0.f;
 				}
 				// 850 group
 				if (MakeBilin(I - Src.U850 * S, J - Src.V850 * S, B))
@@ -868,7 +870,10 @@ void FAerosSimulation::ColumnDiagnostics(FAerosCell& C) const
 		if (Z <= Z850)
 		{
 			const float A = Z / FMath::Max(Z850, 1.f);
-			U = Lerp(C.Us, C.U850, A); V = Lerp(C.Vs, C.V850, A);
+			// Outflow shear decays through the lowest few hundred metres.
+			const float Gust = FMath::Square(FMath::Max(0.f, 1.f - Z / 600.f)) * (1.f - A);
+			U = Lerp(C.Us, C.U850, A) + C.Uo * Gust;
+			V = Lerp(C.Vs, C.V850, A) + C.Vo * Gust;
 		}
 		else
 		{
@@ -884,7 +889,7 @@ void FAerosSimulation::ColumnDiagnostics(FAerosCell& C) const
 	}
 	MeanU /= 13.f; MeanV /= 13.f;
 	float U6, V6; WindAt(6000.f, U6, V6);
-	const float ShU = U6 - C.Us, ShV = V6 - C.Vs;
+	const float ShU = U6 - C.Us - C.Uo, ShV = V6 - C.Vs - C.Vo;
 	C.Shear06 = FMath::Sqrt(ShU * ShU + ShV * ShV);
 	const float Hemi = Settings.LatitudeDeg < 0.f ? -1.f : 1.f;
 	float Cx = MeanU, Cy = MeanV;
@@ -977,7 +982,7 @@ void FAerosSimulation::ColumnPhysics(int32 I, int32 J, FAerosCell& C, float Dt) 
 	if (!bWater && C.Snow > 1.f) Albedo = Lerp(0.2f, 0.8f, FMath::Clamp(C.Snow / 10.f, 0.f, 1.f));
 	Albedo = Lerp(Albedo, 0.55f, C.HailCov * 0.7f);
 	const float SinElev = Settings.bEnableDiurnalCycle ? SinSunElev : 0.32f;
-	const float Aerosol = FMath::Exp(-C.Dust / 30.f - C.Ash / 40.f); // dust storms and ash plumes dim the sun
+	const float Aerosol = FMath::Exp(-C.Dust / 30.f - C.Ash / 40.f - C.Smoke * 0.18f);
 	const float SW = Solar * SinElev * 0.75f * (1.f - Albedo) * (1.f - 0.72f * FMath::Pow(CC, 1.5f)) * Aerosol;
 	const float TgK = C.Tg + K0;
 	const float LWnet = Sigma * TgK * TgK * TgK * TgK * (0.24f - 0.17f * CC);
@@ -1062,7 +1067,10 @@ void FAerosSimulation::ColumnPhysics(int32 I, int32 J, FAerosCell& C, float Dt) 
 	{
 		const float WTherm = Hs > 0.f ? FMath::Pow(G / (C.T + K0) * Hs / (RhoAir * Cp) * HBL, 1.f / 3.f) : 0.f;
 		const float WConv = FMath::Max(0.f, -C.Div) * 1000.f;
-		const float WTrig = 0.5f * WTherm + WConv + FMath::Max(WOrog, 0.f) + 0.8f * MesoscaleLift(GI, GJ) + 0.4f * Hash01(Settings.Seed, GI, GJ, StepSalt);
+		// Colliding outflows lift moist air preferentially on a warm upslope.
+		const float BoundaryLift = FMath::Min(WConv, 1.5f) * FMath::Clamp(-C.ColdPool / 4.f, 0.f, 1.f)
+			* FMath::Clamp(0.12f + 0.04f * (C.Tg - C.T) + 0.12f * WOrog, 0.f, 0.45f);
+		const float WTrig = 0.5f * WTherm + WConv + BoundaryLift + FMath::Max(WOrog, 0.f) + 0.8f * MesoscaleLift(GI, GJ) + 0.4f * Hash01(Settings.Seed, GI, GJ, StepSalt);
 		const float ETrig = 40.f * WTrig * WTrig;
 		const bool bEnvOK = C.CAPE > 100.f && C.Q > 0.006f;
 #ifdef AEROS_SIM_DEBUG
@@ -1153,7 +1161,7 @@ void FAerosSimulation::ColumnPhysics(int32 I, int32 J, FAerosCell& C, float Dt) 
 		C.Rain -= Fall;
 		// Sub-cloud evaporation + downdrafts entraining dry mid-level air build the cold pool
 		const float RH850 = RelativeHumidity(C.T850, C.Q850, 850.f);
-		const float EvapFrac = FMath::Clamp((1.f - C.RH) * FMath::Min(C.LCL, 3000.f) / 2000.f + 0.3f * (1.f - RH850) * C.Conv, 0.f, 0.7f);
+		const float EvapFrac = RainEvaporationFraction(C.RH, RH850, C.LCL, C.Conv, Fall * 3600.f / Dt);
 		// Evaporation cannot exceed what the sub-cloud air can still hold (it saturates)
 		const float Deficit = FMath::Max(0.f, SatMixingRatio(C.T, C.Psfc) - C.Q) * RhoAir * 1000.f; // kg/m2
 		const float E = FMath::Min(Fall * EvapFrac, 0.5f * Deficit);
@@ -1162,6 +1170,7 @@ void FAerosSimulation::ColumnPhysics(int32 I, int32 J, FAerosCell& C, float Dt) 
 		C.ColdPool = FMath::Max(C.ColdPool - Cool, -12.f);
 		C.Q += E / (RhoAir * 1000.f);
 		C.PrecipRate = (Fall - E) / Dt * 3600.f;
+		C.EvaporatedRate = E / Dt * 3600.f;
 		if (C.PrecipRate < 0.01f) C.PrecipRate = 0.f;
 	}
 
@@ -1170,7 +1179,7 @@ void FAerosSimulation::ColumnPhysics(int32 I, int32 J, FAerosCell& C, float Dt) 
 	if (C.Conv > 0.2f && C.W > 12.f && C.FZL < C.EL - 1000.f)
 	{
 		const float DMax = MaxHailForUpdraft(C.W) * FMath::Clamp(C.Q * 1000.f / 13.f, 0.4f, 1.2f) * SmoothStep01(C.Conv);
-		const float Melt = 3.f * C.FZL * 0.001f; // mm lost per km of fall through warm air
+		const float Melt = HailMeltMM(C.FZL, DMax, C.T);
 		const float D = DMax - Melt;
 		if (D >= 5.f && C.PrecipRate > 0.5f) C.Hail = D;
 	}
@@ -1218,7 +1227,9 @@ void FAerosSimulation::ColumnPhysics(int32 I, int32 J, FAerosCell& C, float Dt) 
 		}
 		else if (PT == EAerosPrecipType::Snow || PT == EAerosPrecipType::Sleet)
 		{
-			C.Snow += RmmStep * (C.Tg <= 0.5f ? 1.f : 0.4f) * (PT == EAerosPrecipType::Sleet ? 0.5f : 1.f);
+			const float Exposure = FMath::Clamp(C.ElevDY * (Settings.LatitudeDeg >= 0.f ? 1.f : -1.f), -0.5f, 0.5f);
+			C.Snow += RmmStep * FMath::Clamp((C.Tg <= 0.5f ? 1.f : 0.4f) - Exposure * SinElev, 0.f, 1.f)
+				* (PT == EAerosPrecipType::Sleet ? 0.5f : 1.f);
 		}
 		if (C.Hail > 0.f) C.HailCov += RmmStep / 2.f;
 
@@ -1242,7 +1253,8 @@ void FAerosSimulation::ColumnPhysics(int32 I, int32 J, FAerosCell& C, float Dt) 
 		const float RainMM = C.PrecipRate * Dt / 3600.f * LiquidFrac;
 		// Saturation-excess runoff from wet areas (variable source area), the rest tries to infiltrate
 		const float SatFrac = FMath::Pow(C.Soil / SoilCapacity, 4.f);
-		const float DirectRunoff = (RainMM + MeltCm) * (0.03f + 0.9f * SatFrac);
+		const float Slope = FMath::Clamp(6.f * FMath::Sqrt(C.ElevDX * C.ElevDX + C.ElevDY * C.ElevDY), 0.f, 1.f);
+		const float DirectRunoff = (RainMM + MeltCm) * (0.03f + 0.9f * SatFrac + 0.24f * Slope * (1.f - SatFrac));
 		const float WaterIn = (RainMM + MeltCm - DirectRunoff) + C.Flood * 1000.f;
 		// Infiltration: fast in dry soil, slow when saturated, very slow on frozen or crusted desert soil
 		const float InfRate = (C.Tg < -1.f ? 0.5f : 2.f + 18.f * (1.f - C.Soil / SoilCapacity)) * (1.f - 0.8f * Aridity); // mm/h
@@ -1277,6 +1289,23 @@ void FAerosSimulation::ColumnPhysics(int32 I, int32 J, FAerosCell& C, float Dt) 
 	}
 
 	// ---- 8d. Volcanic ash fall ------------------------------------------------------
+	// Subgrid slope failure and dry lightning ignition. Smoke moves with
+	// the boundary layer, while burnt fuel and debris stay on the ground.
+	const float SlopeRisk = FMath::Clamp((C.ElevDX*C.ElevDX + C.ElevDY*C.ElevDY - 0.04f) * 5.f, 0.f, 1.f);
+	const float Failure = SlopeRisk * FMath::Clamp((C.Soil / SoilCapacity - 0.82f) * 6.f, 0.f, 1.f)
+		* FMath::Clamp(C.PrecipRate / 20.f, 0.f, 1.f);
+	C.Slide = bWater ? 0.f : FMath::Max(Failure, C.Slide * FMath::Exp(-Dt / 10800.f));
+	if (C.Fire > 0.f)
+	{
+		const float Fuel = (1.f - C.Burn) * (1.f - Aridity) * (1.f - C.Wet);
+		C.Fire = bWater ? 0.f : FMath::Clamp(C.Fire + Dt * C.Fire *
+			(0.004f * Fuel - 0.001f - 0.003f * C.PrecipRate - 0.004f * C.Wet), 0.f, 1.f);
+		if (C.Fire < 0.001f) C.Fire = 0.f;
+		C.Burn = FMath::Min(1.f, C.Burn + Dt * C.Fire / 5400.f);
+		C.Smoke += Dt * C.Fire * 0.008f;
+		C.T += Dt * C.Fire * 0.001f;
+	}
+	C.Smoke *= FMath::Exp(-Dt * (1.f + C.PrecipRate) / 3600.f);
 	C.AshFall = 0.f;
 	if (C.Ash > 0.001f)
 	{
@@ -1336,6 +1365,9 @@ void FAerosSimulation::ColumnPhysics(int32 I, int32 J, FAerosCell& C, float Dt) 
 		C.LowForm = Condensate > L.Low.Cover ? Lerp(L.Low.Form, 0.f, SmoothStep01((Condensate - L.Low.Cover) / 0.3f)) : L.Low.Form;
 		C.MidCover = L.Mid.Cover; C.MidBase = L.Mid.Base; C.MidTop = L.Mid.Top; C.MidForm = L.Mid.Form;
 		C.HighCover = L.High.Cover; C.HighBase = L.High.Base; C.HighTop = L.High.Top; C.HighForm = L.High.Form;
+		const auto Species = Aeros::CloudTypes::SpeciesWeights(C.U500 * C.ElevDX + C.V500 * C.ElevDY,
+			C.LapseRate75, C.MidCover, C.Shear06);
+		C.Lens = Species.Lens; C.Turrets = Species.Turrets; C.Tufts = Species.Tufts; C.Hooks = Species.Hooks;
 	}
 
 	float Vis = 30000.f;
@@ -1347,6 +1379,7 @@ void FAerosSimulation::ColumnPhysics(int32 I, int32 J, FAerosCell& C, float Dt) 
 		if (PT == EAerosPrecipType::Snow && Wind > 12.f) Vis *= 0.3f;
 	}
 	if (C.Dust > 0.05f) Vis = FMath::Min(Vis, 6500.f / C.Dust);            // extinction ~0.6 m2/g over a 1 km layer
+	if (C.Smoke > 0.05f) Vis = FMath::Min(Vis, 3500.f / C.Smoke);
 	if (C.AshFall > 0.01f) Vis = FMath::Min(Vis, 3000.f / (1.f + C.AshFall * 20.f));
 	if (C.Blow > 0.f) Vis = Lerp(Vis, 80.f, C.Blow);                       // whiteout
 	C.Visibility = FMath::Max(Vis, 20.f);
@@ -1571,6 +1604,7 @@ void FAerosSimulation::DetectAndTrackStorms(float Interval)
 
 	struct FComp
 	{
+		float PeakOutflow = 0.f;
 		float SumW = 0.f, SumX = 0.f, SumY = 0.f, SumSU = 0.f, SumSV = 0.f;
 		int32 Count = 0, Start = 0;
 		float MaxDBZ = -32.f, MaxW = 0.f, MaxHail = 0.f, MaxRain = 0.f, MaxTop = 0.f, MaxConv = 0.f;
@@ -1607,6 +1641,7 @@ void FAerosSimulation::DetectAndTrackStorms(float Interval)
 			if (C.W > Comp.MaxW) { Comp.MaxW = C.W; Comp.WIdx = K; Comp.CAPE = C.CAPE; Comp.SRH01 = C.SRH01; Comp.SRH03 = C.SRH03; Comp.Shear = C.Shear06; Comp.LCL = C.LCL; }
 			if (C.Hail > Comp.MaxHail) { Comp.MaxHail = C.Hail; Comp.HailIdx = K; }
 			Comp.MaxRain = FMath::Max(Comp.MaxRain, C.PrecipRate);
+			Comp.PeakOutflow = FMath::Max(Comp.PeakOutflow, FMath::Square(C.Uo) + FMath::Square(C.Vo));
 			Comp.MaxConv = FMath::Max(Comp.MaxConv, C.Conv);
 			if (C.Conv > 0.05f) Comp.MaxTop = FMath::Max(Comp.MaxTop, C.CloudTop);
 			Comp.MaxLtg = FMath::Max(Comp.MaxLtg, C.Lightning);
@@ -1641,11 +1676,22 @@ void FAerosSimulation::DetectAndTrackStorms(float Interval)
 		const float X = Comp.SumX / Comp.SumW, Y = Comp.SumY / Comp.SumW;
 		const float Radius = FMath::Sqrt(Comp.Count / PI) * DX;
 
+		const FAerosTrackedStorm* SplitFrom = nullptr;
+		float SplitDist = TNumericLimits<float>::Max();
 		int32 BestIdx = -1; float BestD = TNumericLimits<float>::Max();
 		for (int32 P = 0; P < Storms.Num(); ++P)
 		{
 			const FAerosTrackedStorm& S = Storms[P];
-			if (S.bMatched) continue;
+			if (S.bMatched)
+			{
+				const float Offset = FMath::Square(X - S.X) + FMath::Square(Y - S.Y);
+				if (Offset < SplitDist && Offset < FMath::Square(S.Data.RadiusKm * 1000.f + DX))
+				{
+					SplitDist = Offset;
+					SplitFrom = &S;
+				}
+				continue;
+			}
 			const float PredX = S.X + float(S.Data.Velocity.X) * Interval, PredY = S.Y - float(S.Data.Velocity.Y) * Interval;
 			const float D = FMath::Sqrt(FMath::Square(PredX - X) + FMath::Square(PredY - Y));
 			const float Gate = S.Data.RadiusKm * 1000.f + Radius + 3.f * DX;
@@ -1689,6 +1735,29 @@ void FAerosSimulation::DetectAndTrackStorms(float Interval)
 		D.STP = Comp.MaxSTP; D.SCP = Comp.MaxSCP; D.Mesocyclone = Comp.MaxMeso;
 		D.Intensity = FMath::Clamp(FMath::Max((Comp.MaxDBZ - 30.f) / 35.f, Comp.MaxW / 50.f), 0.f, 1.f);
 		D.Type = Comp.MaxMeso > 0.5f ? EAerosStormType::Supercell : (Comp.Count >= 8 ? EAerosStormType::Multicell : EAerosStormType::SingleCell);
+		// Shape in storm-relative coordinates. A bowed line has a forward
+		// centre and trailing wings on both sides of the storm motion.
+		const float Speed = FMath::Sqrt(VX*VX + VY*VY);
+		if (Comp.Count >= 12 && Speed > 2.f)
+		{
+			float Along2 = 0.f, Across2 = 0.f, Bend = 0.f, Wing = 0.f;
+			for (int32 NCell = Comp.Start; NCell < Comp.Start + Comp.Count; ++NCell)
+			{
+				const int32 Idx = CompCells[NCell];
+				const float PX = (Idx % NX + 0.5f) * DX - X, PY = (Idx / NX + 0.5f) * DX - Y;
+				const float Along = (PX*VX + PY*VY) / Speed;
+				const float Across = (PY*VX - PX*VY) / Speed;
+				Along2 += Along*Along; Across2 += Across*Across;
+				Bend -= Along * Across*Across;
+				Wing += Across;
+			}
+			const float Span = FMath::Sqrt(Across2 / Comp.Count);
+			D.bSquallLine = Span > 8500.f && Across2 > 3.f * Along2;
+			D.bBowEcho = D.bSquallLine && Bend > 0.1f * Span * Across2 && FMath::Abs(Wing) < Span * Comp.Count * 0.5f;
+			if (D.bSquallLine && Comp.PeakOutflow > 625.f)
+				D.SevereTrackKm = (Former ? Former->Data.SevereTrackKm : 0.f) + Speed * Interval * 0.001f;
+		}
+		D.DownburstMs = FMath::Clamp((Comp.MaxRain - 18.f) * 0.24f + 0.38f * FMath::Sqrt(Comp.PeakOutflow), 0.f, 36.f);
 		// Updraft and hail core between cells: weighted centre of the 3x3 cells round the maximum (the
 		// strongest cell's centre jumped 2-2.8 km whenever the maximum changed cell)
 		auto Peak = [this](int32 Idx, bool bHail, float& OutX, float& OutY)
@@ -1773,8 +1842,9 @@ void FAerosSimulation::DetectAndTrackStorms(float Interval)
 			const float Load = SupercellPrecipLoad(Env.Q * 1000.f, Env.LCL, RelativeHumidity(Env.T850, Env.Q850, 850.f));
 			D.PrecipLoad = Former ? Former->Data.PrecipLoad + (Load - Former->Data.PrecipLoad) * (1.f - FMath::Pow(0.8f, PerMin)) : Load;
 		}
-		D.Anvil = Former ? Former->Data.Anvil : 0.f;
-		D.AnvilTop = Former ? Former->Data.AnvilTop : D.CloudTop;
+		// A detached daughter keeps the old high cloud but never the parent's identity.
+		D.Anvil = Former ? Former->Data.Anvil : (SplitFrom ? 0.55f * SplitFrom->Data.Anvil : 0.f);
+		D.AnvilTop = Former ? Former->Data.AnvilTop : (SplitFrom ? FMath::Max(D.CloudTop, SplitFrom->Data.AnvilTop) : D.CloudTop);
 		UpdateAnvil(D.Anvil, D.AnvilTop, D.CloudTop, Interval);
 		T.WSmooth = Former ? Former->WSmooth + (D.MaxUpdraft - Former->WSmooth) * (1.f - FMath::Pow(0.5f, PerMin)) : D.MaxUpdraft;
 		D.PeakUpdraft = FMath::Max(Former ? Former->Data.PeakUpdraft : 0.f, T.WSmooth);
@@ -1794,8 +1864,25 @@ void FAerosSimulation::DetectAndTrackStorms(float Interval)
 	for (const FAerosTrackedStorm& Old : Storms)
 	{
 		if (Old.bMatched || Old.Data.Anvil < 0.05f) continue;
+		// Retire an absorbed tower only when its predicted centre is well inside
+		// a larger active cell. Transfer the high cloud instead of duplicating it.
+		bool bAbsorbed = false;
+		for (FAerosTrackedStorm& Receiver : Next)
+		{
+			if (Receiver.Data.NumCells <= Old.Data.NumCells || Receiver.Data.MaxUpdraft <= 0.f) continue;
+			const float Dist2 = FMath::Square(Old.X + float(Old.Data.Velocity.X) * Interval - Receiver.X)
+				+ FMath::Square(Old.Y - float(Old.Data.Velocity.Y) * Interval - Receiver.Y);
+			if (Dist2 > FMath::Square(Receiver.Data.RadiusKm * 600.f)) continue;
+			Receiver.Data.Anvil = FMath::Max(Receiver.Data.Anvil, Old.Data.Anvil);
+			Receiver.Data.AnvilTop = FMath::Max(Receiver.Data.AnvilTop, Old.Data.AnvilTop);
+			bAbsorbed = true;
+			break;
+		}
+		if (bAbsorbed) continue;
 		FAerosTrackedStorm R = Old;
 		FAerosStormData& D = R.Data;
+		D.bSquallLine = D.bBowEcho = false;
+		D.SevereTrackKm = D.DownburstMs = 0.f;
 		const float MX = float(D.Velocity.X) * Interval, MY = -float(D.Velocity.Y) * Interval;   // world -> domain (y north)
 		R.X += MX; R.Y += MY; R.UX += MX; R.UY += MY; R.HX += MX; R.HY += MY;
 		R.WSmooth = 0.f;
@@ -1863,6 +1950,13 @@ void FAerosSimulation::GenerateLightning(float Interval)
 			Strike.PeakCurrent = 12.f + 45.f * U3 * U3;
 			Strike.bCloudToGround = U1 < 0.3f;
 			Strike.StormId = D.Id;
+			if (Strike.bCloudToGround && Strike.PeakCurrent > 30.f)
+			{
+				FAerosCell& Hit = Cells[FMath::Clamp(int32(X / DX),0,NX-1) + NX * FMath::Clamp(int32(Y / DX),0,NY-1)];
+				if (Hit.Water < 0.1f && Hit.Wet < 0.15f && Hit.Snow < 0.1f && Hit.PrecipRate < 0.5f &&
+					Hit.Tg > 23.f && Hit.RH < 0.45f && Hit.Burn < 0.7f && Hit.Soil < 0.35f * SoilCapacity)
+					Hit.Fire = FMath::Max(Hit.Fire, 0.12f);
+			}
 			Lightning.Add(Strike);
 		}
 	}
@@ -2365,7 +2459,9 @@ void FAerosSimulation::FillSnapshot(FAerosSnapshot& Out) const
 		S.LowForm = C.LowForm;
 		S.MidCover = C.MidCover; S.MidBase = C.MidBase; S.MidTop = C.MidTop; S.MidForm = C.MidForm;
 		S.HighCover = C.HighCover; S.HighBase = C.HighBase; S.HighTop = C.HighTop; S.HighForm = C.HighForm;
+		S.Lens = C.Lens; S.Turrets = C.Turrets; S.Tufts = C.Tufts; S.Hooks = C.Hooks;
 		S.PrecipRate = C.PrecipRate; S.Hail = C.Hail; S.DBZ = C.DBZ; S.Lightning = C.Lightning;
+		S.EvaporatedRate = C.EvaporatedRate;
 		S.Conv = C.Conv; S.W = C.W; S.Meso = C.Meso;
 		S.CAPE = C.CAPE; S.CIN = C.CIN; S.LCL = C.LCL; S.LFC = C.LFC; S.EL = C.EL; S.FZL = C.FZL; S.LI = C.LI;
 		S.SRH01 = C.SRH01; S.SRH03 = C.SRH03; S.Shear06 = C.Shear06; S.STP = C.STP; S.SCP = C.SCP; S.SHIP = C.SHIP;
@@ -2373,6 +2469,7 @@ void FAerosSimulation::FillSnapshot(FAerosSnapshot& Out) const
 		S.Soil = C.Soil / SoilCapacity; S.Elev = C.Elev;
 		S.Flood = C.Flood; S.FlowU = C.FlowU; S.FlowV = C.FlowV; S.Eta = C.Eta;
 		S.Dust = C.Dust; S.AshFall = C.AshFall; S.AshDepth = C.AshDepth; S.Blow = C.Blow; S.FeelsLike = C.FeelsLike;
+		S.Fire = C.Fire; S.Burn = C.Burn; S.Smoke = C.Smoke; S.Slide = C.Slide;
 		S.bWater = C.Water >= 0.5f ? 1 : 0;
 		S.PType = C.PType; S.Phen = C.Phen;
 	}

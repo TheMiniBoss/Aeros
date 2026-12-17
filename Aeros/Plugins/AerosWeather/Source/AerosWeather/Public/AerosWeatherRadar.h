@@ -19,6 +19,8 @@ enum class EAerosRadarProduct : uint8
 	Velocity      UMETA(DisplayName = "Radial Velocity (m/s)"),
 	PrecipType    UMETA(DisplayName = "Precipitation Type"),
 	Hazards       UMETA(DisplayName = "Hazards (flood, dust, ash, sea level)"),
+	Rotation      UMETA(DisplayName = "Low-level rotation"),
+	Outflow       UMETA(DisplayName = "Downbursts and outflow"),
 };
 
 UCLASS(Blueprintable)

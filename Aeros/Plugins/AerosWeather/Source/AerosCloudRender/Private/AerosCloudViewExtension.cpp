@@ -34,7 +34,11 @@ namespace AerosCloudRenderInternal
 	TAutoConsoleVariable<float> CVarHaze(TEXT("r.AerosClouds.Haze"), 1.f,
 		TEXT("Scale of the aerial perspective in front of the clouds (1 = physical, 0 = off)."), ECVF_RenderThreadSafe);
 	TAutoConsoleVariable<int32> CVarQuality(TEXT("r.AerosClouds.Quality"), 2,
-		TEXT("Cloud quality 0-3: max ray steps 96 / 128 / 192 / 256, sun samples 3 / 4 / 6 / 8, trace at 1/4 resolution at 0 (1/2 otherwise)."), ECVF_RenderThreadSafe);
+		TEXT("0 economy, 1 balanced, 2 adaptive (default), 3 full storm shading."), ECVF_RenderThreadSafe);
+	TAutoConsoleVariable<int32> CVarStormScale(TEXT("r.AerosClouds.StormScale"), 0,
+		TEXT("Quality 2 storm tracing: 0 automatic, 2-4 force one sample per NxN block."), ECVF_RenderThreadSafe);
+	TAutoConsoleVariable<int32> CVarCloudPreview(TEXT("r.AerosClouds.Preview"), 0,
+		TEXT("Isolate a cloud profile: 0 simulation, 1 lenticularis, 2 castellanus, 3 floccus, 4 fibratus, 5 uncinus, 6 spissatus, 7 cumulus, 8 mamma, 9 stratus, 10 stratocumulus, 11 nimbostratus, 12 cirrostratus, 13 cirrocumulus."), ECVF_RenderThreadSafe);
 	TAutoConsoleVariable<float> CVarTornadoK(TEXT("r.AerosClouds.TornadoK"), 2.f,
 		TEXT("Condensation calibration K of the tornado funnels (Core/AerosFunnel.h): higher = funnels reach lower."), ECVF_Default);
 	TAutoConsoleVariable<int32> CVarTornadoDebug(TEXT("r.AerosClouds.TornadoDebug"), 0,
@@ -65,6 +69,9 @@ namespace AerosCloudRenderInternal
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, ShapeMap)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, LayerMapA)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, LayerMapB)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SpeciesMap)
+		SHADER_PARAMETER_RDG_TEXTURE(Texture2D, FallMap)
+		SHADER_PARAMETER(uint32, CloudPreview)
 		SHADER_PARAMETER(FVector2f, HighWindDir)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, VolumePrev)
 		SHADER_PARAMETER_RDG_TEXTURE(Texture3D, VolumeCur)
@@ -75,6 +82,7 @@ namespace AerosCloudRenderInternal
 		SHADER_PARAMETER(float, VolumeBlend)
 		SHADER_PARAMETER(float, VolumeWeight)
 		SHADER_PARAMETER(FVector3f, NoiseOffsetKm)
+		SHADER_PARAMETER(float, LiftPhase)
 		SHADER_PARAMETER_ARRAY(FVector4f, TornadoA, [4])   // ground km xyz, cloud base km
 		SHADER_PARAMETER_ARRAY(FVector4f, TornadoB, [4])   // axis Bezier P1.xy, P2.xy (km offsets)
 		SHADER_PARAMETER_ARRAY(FVector4f, TornadoC, [4])   // top offset xy (km), Vmax (m/s), core radius (km)
@@ -120,6 +128,26 @@ namespace AerosCloudRenderInternal
 	};
 	IMPLEMENT_GLOBAL_SHADER(FShadowMapCS, "/Plugin/AerosWeather/Private/AerosClouds.usf", "ShadowMapCS", SF_Compute);
 
+	class FAirCS : public FGlobalShader
+	{
+	public:
+		DECLARE_GLOBAL_SHADER(FAirCS);
+		SHADER_USE_PARAMETER_STRUCT(FAirCS, FGlobalShader);
+		BEGIN_SHADER_PARAMETER_STRUCT(FParameters, )
+			SHADER_PARAMETER_STRUCT_INCLUDE(FCloudDataParameters, Data)
+			SHADER_PARAMETER(FVector4f, AirRect)
+			SHADER_PARAMETER(FVector4f, OldAirRect)
+			SHADER_PARAMETER(FVector4f, AirStep)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture3D, OldAir)
+			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture3D<float4>, NextAir)
+		END_SHADER_PARAMETER_STRUCT()
+		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
+		{
+			return IsFeatureLevelSupported(Parameters.Platform, ERHIFeatureLevel::SM5);
+		}
+	};
+	IMPLEMENT_GLOBAL_SHADER(FAirCS, "/Plugin/AerosWeather/Private/AerosClouds.usf", "AirCS", SF_Compute);
+
 	class FTraceCS : public FGlobalShader
 	{
 	public:
@@ -135,6 +163,8 @@ namespace AerosCloudRenderInternal
 			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, OutColor)
 			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float2>, OutDepth)
 			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float>, OutMask)
+			SHADER_PARAMETER(FVector4f, AirRect)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture3D, AirField)
 		END_SHADER_PARAMETER_STRUCT()
 
 		static bool ShouldCompilePermutation(const FGlobalShaderPermutationParameters& Parameters)
@@ -189,6 +219,12 @@ namespace AerosCloudRenderInternal
 			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, SceneDepthTexture)
 			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, CloudColor)
 			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, CloudDepth)
+			SHADER_PARAMETER(FVector4f, Optics)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, ImpactMap)
+			SHADER_PARAMETER_RDG_TEXTURE(Texture2D, TrackMap)
+			SHADER_PARAMETER(FVector4f, TrackRect)
+			SHADER_PARAMETER_SAMPLER(SamplerState, DataSampler)
+			SHADER_PARAMETER(FVector4f, DomainCm)
 			SHADER_PARAMETER_ARRAY(FVector4f, FlashPosKm, [8])
 			SHADER_PARAMETER(uint32, NumFlashes)
 			SHADER_PARAMETER_RDG_TEXTURE_UAV(RWTexture2D<float4>, OutSceneColor)
@@ -368,7 +404,12 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 	const FIntRect ViewRect = SceneColor.ViewRect;
 	const FIntPoint FullSize = ViewRect.Size();
 	const int32 Quality = FMath::Clamp(CVarQuality.GetValueOnRenderThread(), 0, 3);
-	const int32 TraceScale = Quality == 0 ? 4 : 2;
+	const bool bStorm = CVarCloudPreview.GetValueOnRenderThread() == 0 &&
+		(!RTParams.Storms.IsEmpty() || !RTParams.Tornadoes.IsEmpty());
+	const int32 Override = CVarStormScale.GetValueOnRenderThread();
+	const int32 StormScale = Override > 0 ? FMath::Clamp(Override, 2, 4) : (RTParams.bFastWeather ? 4 : 3);
+	const int32 TraceScale = Quality == 0 ? 4 : Quality == 1 ? 3 :
+		(Quality == 2 && bStorm ? StormScale : 2);
 	const FIntPoint HalfSize = FIntPoint::DivideAndRoundUp(FullSize, TraceScale);   // traced resolution
 
 	const double Time = View.Family ? View.Family->Time.GetWorldTimeSeconds() : 0.0;
@@ -395,6 +436,7 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 
 	const FVector ViewOrigin = View.ViewMatrices.GetViewOrigin();
 	const double Dt = History.Time >= 0.0 ? Time - History.Time : -1.0;
+	const int32 Preview = FMath::Clamp(CVarCloudPreview.GetValueOnRenderThread(), 0, 13);
 	const TCHAR* ResetReason = nullptr;
 	if (!History.Color.IsValid() || !History.Depth.IsValid())
 	{
@@ -403,6 +445,10 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 	else if (History.Color->GetDesc().Extent != FullSize)
 	{
 		ResetReason = TEXT("size");
+	}
+	else if (History.Preview != Preview)
+	{
+		ResetReason = TEXT("cloud preview");
 	}
 	else if (View.bCameraCut)
 	{
@@ -424,6 +470,7 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 			UE_LOG(LogTemp, Log, TEXT("AerosClouds: history reset (%s) view %u, %dx%d"), ResetReason, ViewKey, HalfSize.X, HalfSize.Y);
 		}
 	}
+	History.Preview = Preview;
 	const bool bHistoryValid = ResetReason == nullptr;
 	const float DeltaTime = bHistoryValid ? float(Dt) : 0.f;
 	// The voxel blend ramps 0 -> 1 in 1 s and restarts at 0 on a grid swap (which shows the same
@@ -446,9 +493,11 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 		Common.TraceScale = TraceScale;
 		// Traced pixel inside each block, cycling over the block (ordered so neighbours differ)
 		static const int32 Order2[4][2] = { {0, 0}, {1, 1}, {1, 0}, {0, 1} };
+		static constexpr int32 Order3[9] = {4, 0, 8, 2, 6, 5, 3, 1, 7};
 		static const int32 Order4[16] = { 0, 10, 2, 8, 5, 15, 7, 13, 1, 11, 3, 9, 4, 14, 6, 12 };
 		const uint32 Phase = Common.FrameIndex;
 		Common.JitterOffset = TraceScale == 2 ? FIntPoint(Order2[Phase % 4][0], Order2[Phase % 4][1])
+			: TraceScale == 3 ? FIntPoint(Order3[Phase % 9] % 3, Order3[Phase % 9] / 3)
 			: FIntPoint(Order4[Phase % 16] % 4, Order4[Phase % 16] / 4);
 		Common.MaxSteps = Steps[Quality];
 		Common.LightSteps = Light[Quality];
@@ -463,6 +512,10 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 	DataParams.ShapeMap = RegisterOr(GraphBuilder, Data.ShapeMap, TEXT("AerosClouds.ShapeMap"), false);
 	DataParams.LayerMapA = RegisterOr(GraphBuilder, Data.LayerMapA, TEXT("AerosClouds.LayerMapA"), false);
 	DataParams.LayerMapB = RegisterOr(GraphBuilder, Data.LayerMapB, TEXT("AerosClouds.LayerMapB"), false);
+	DataParams.SpeciesMap = RegisterOr(GraphBuilder, Data.SpeciesMap, TEXT("AerosClouds.SpeciesMap"), false);
+	DataParams.FallMap = RegisterOr(GraphBuilder, Data.FallMap, TEXT("AerosClouds.FallMap"), false);
+	DataParams.CloudPreview = Preview;
+	DataParams.LiftPhase = Data.LiftPhase;
 	DataParams.HighWindDir = Data.HighWindDir;
 	DataParams.VolumePrev = RegisterOr(GraphBuilder, Data.VolumePrev, TEXT("AerosClouds.VolumePrev"), true);
 	DataParams.VolumeCur = RegisterOr(GraphBuilder, Data.VolumeCur, TEXT("AerosClouds.VolumeCur"), true);
@@ -471,11 +524,12 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 	DataParams.RectPrevCm = Data.RectPrevCm;
 	DataParams.RectCurCm = Data.RectCurCm;
 	DataParams.VolumeBlend = Data.VolumeBlend;
-	DataParams.VolumeWeight = Data.VolumeWeight;
+	DataParams.VolumeWeight = Preview ? 0.f : Data.VolumeWeight;
 	DataParams.NoiseOffsetKm = Data.NoiseOffsetKm;
 	DataParams.NumTornadoes = 0;
 	for (const FAerosCloudTornado& Tw : Data.Tornadoes)
 	{
+		if (Preview) break;
 		if (DataParams.NumTornadoes >= 4u || Tw.Fade <= 0.f) continue;
 		const uint32 Ti = DataParams.NumTornadoes++;
 		DataParams.TornadoA[Ti] = FVector4f(Tw.GroundKm, Tw.CloudBaseKm);
@@ -483,7 +537,7 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 		DataParams.TornadoC[Ti] = FVector4f(Tw.TopKm.X, Tw.TopKm.Y, Tw.VmaxMs, Tw.CoreRadiusM * 0.001f);
 		DataParams.TornadoD[Ti] = FVector4f(Tw.K, Tw.SpinPhase, Tw.RopeOut, float(Tw.NumSubVortices));
 		DataParams.TornadoE[Ti] = FVector4f(Tw.DustTint, Tw.SubPhase);
-		DataParams.TornadoF[Ti] = FVector4f(Tw.Fade, 0.f, 0.f, 0.f);
+		DataParams.TornadoF[Ti] = FVector4f(Tw.Fade, Tw.Profile.X, Tw.Profile.Y, Tw.Profile.Z);
 	}
 	for (uint32 Ti = DataParams.NumTornadoes; Ti < 4u; ++Ti)
 	{
@@ -494,6 +548,7 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 	DataParams.NumStorms = 0;
 	for (const FAerosCloudStorm& Sw : Data.Storms)
 	{
+		if (Preview) break;
 		if (DataParams.NumStorms >= 4u || Sw.Fade <= 0.f) continue;
 		const uint32 Si = DataParams.NumStorms++;
 		DataParams.StormA[Si] = FVector4f(Sw.UpdraftKm, Sw.BaseKm);
@@ -535,6 +590,33 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 	}
 
 	// 1. Trace at half resolution.
+	// Persistent 3D refinement near the closest rotating updraft. Use the
+	// cloud volume as a valid fallback binding when the local grid is disabled.
+	FRDGTextureRef AirField = DataParams.VolumeCur;
+	FVector4f AirRect(0,0,0,0);
+	if (bStorm && DataParams.NumStorms && DataParams.VolumeWeight > 0.1f && Quality >= 1)
+	{
+		const auto& Core = DataParams.StormA[0];
+		const float Span = FMath::Clamp(18.f + float(FVector2f(Core.X - Common.CameraKm.X, Core.Y - Common.CameraKm.Y).Size()) * 0.5f, 18.f, 42.f);
+		AirRect = FVector4f(Core.X, Core.Y, Span, 18.f);
+		const bool Reuse = bHistoryValid && History.Air.IsValid();
+		const FIntVector Size(96,96,48);
+		AirField = GraphBuilder.CreateTexture(FRDGTextureDesc::Create3D(Size, PF_FloatRGBA, FClearValueBinding::Black,
+			TexCreate_ShaderResource | TexCreate_UAV), TEXT("AerosClouds.Air"));
+		auto* A = GraphBuilder.AllocParameters<FAirCS::FParameters>();
+		A->Data = DataParams;
+		A->AirRect = AirRect;
+		A->OldAirRect = Reuse ? History.AirRect : AirRect;
+		A->AirStep = FVector4f(Common.MotionKmS.X * DeltaTime, Common.MotionKmS.Y * DeltaTime,
+			FMath::Min(DeltaTime * Data.WeatherRate, 3.f), Reuse ? 1.f : 0.f);
+		A->OldAir = Reuse ? GraphBuilder.RegisterExternalTexture(History.Air) : DataParams.VolumeCur;
+		A->NextAir = GraphBuilder.CreateUAV(AirField);
+		TShaderMapRef<FAirCS> Shader(GetGlobalShaderMap(View.GetFeatureLevel()));
+		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Aeros local atmosphere"), Shader, A, FIntVector(12,12,12));
+		GraphBuilder.QueueTextureExtraction(AirField, &History.Air);
+		History.AirRect = AirRect;
+	}
+	else History.Air.SafeRelease();
 	const FRDGTextureDesc ColorDesc = FRDGTextureDesc::Create2D(HalfSize, PF_FloatRGBA, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV);
 	const FRDGTextureDesc DepthDesc = FRDGTextureDesc::Create2D(HalfSize, PF_G32R32F, FClearValueBinding::Black, TexCreate_ShaderResource | TexCreate_UAV);
 	FRDGTextureRef TraceColor = GraphBuilder.CreateTexture(ColorDesc, TEXT("AerosClouds.TraceColor"));
@@ -550,6 +632,8 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 		P->OutColor = GraphBuilder.CreateUAV(TraceColor);
 		P->OutDepth = GraphBuilder.CreateUAV(TraceDepth);
 		P->OutMask = GraphBuilder.CreateUAV(TraceMask);
+		P->AirRect = AirRect;
+		P->AirField = AirField;
 		TShaderMapRef<FTraceCS> Shader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Trace %dx%d", HalfSize.X, HalfSize.Y), Shader, P,
 			FComputeShaderUtils::GetGroupCount(HalfSize, 8));
@@ -627,6 +711,12 @@ FScreenPassTexture FAerosCloudViewExtension::Render_RenderThread(FRDGBuilder& Gr
 		P->SceneDepthTexture = SceneDepth;
 		P->CloudColor = AccumColor;
 		P->CloudDepth = AccumDepth;
+		P->Optics = Data.Optics;
+		P->ImpactMap = RegisterOr(GraphBuilder, Data.ImpactMap, TEXT("AerosClouds.ImpactMap"), false);
+		P->TrackMap = RegisterOr(GraphBuilder, Data.TrackMap, TEXT("AerosClouds.TrackMap"), false);
+		P->TrackRect = Data.TrackRect;
+		P->DomainCm = DataParams.DomainCm;
+		P->DataSampler = DataParams.DataSampler;
 		P->OutSceneColor = GraphBuilder.CreateUAV(Output);
 		TShaderMapRef<FCompositeCS> Shader(GetGlobalShaderMap(View.GetFeatureLevel()));
 		FComputeShaderUtils::AddPass(GraphBuilder, RDG_EVENT_NAME("Composite"), Shader, P,

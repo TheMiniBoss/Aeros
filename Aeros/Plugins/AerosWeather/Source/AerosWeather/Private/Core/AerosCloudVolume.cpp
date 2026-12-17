@@ -27,6 +27,9 @@ namespace AerosCloudVolumeInternal
 		float Overshoot = 0.f;           // km above the EL
 		float Darkness = 0.f;            // 0-1
 		float FlankX[4] = {}, FlankY[4] = {}, FlankTop[4] = {};
+		float FlankR[4] = {};
+		int32 FlankCount = 0;
+		float Waist = 0.f, Spread = 0.f;
 		float Reach = 10.f;              // km: columns farther than this from the updraft ignore the storm
 		bool bActive = true;             // false: a dead storm's anvil alone (no tower, rain, flank)
 		float Collapse = 0.f;            // 0-1: the tower thins as the updraft collapses
@@ -82,6 +85,24 @@ float FAerosCloudVolume::SampleDensity(const TArray<uint8>& RG8, const FAerosClo
 	if (X < 0 || Y < 0 || Z < 0 || X >= Desc.NX || Y >= Desc.NY || Z >= Desc.NZ) return 0.f;
 	const int32 Index = 2 * (X + Y * Desc.NX + Z * Desc.NX * Desc.NY);
 	return RG8.IsValidIndex(Index) ? RG8[Index] / 255.f : 0.f;
+}
+
+float FAerosCloudVolume::DensityAt(const TArray<uint8>& G, const FAerosCloudVolumeDesc& D, const FVector& P)
+{
+	if (G.Num() != 2 * D.NX * D.NY * D.NZ) return -1.f;
+	const float U = float((P.X - D.Center.X) * 1.e-5 / D.SizeKm + 0.5);
+	const float V = float((P.Y - D.Center.Y) * 1.e-5 / D.SizeKm + 0.5);
+	if (U < 0.04f || V < 0.04f || U > 0.96f || V > 0.96f) return -1.f;
+	const float X = U * D.NX - 0.5f, Y = V * D.NY - 0.5f, Z = float(P.Z * 1.e-5) / D.VoxelKmZ() - 0.5f;
+	const int32 I = FMath::FloorToInt(X), J = FMath::FloorToInt(Y), K = FMath::FloorToInt(Z);
+	if (I < 0 || J < 0 || K < 0 || I + 1 >= D.NX || J + 1 >= D.NY || K + 1 >= D.NZ) return -1.f;
+	auto Plane = [&](int32 L)
+	{
+		const int32 A = 2 * (I + D.NX * (J + L * D.NY)), B = A + 2 * D.NX;
+		return FMath::Lerp(FMath::Lerp(float(G[A]), float(G[A+2]), X-I),
+			FMath::Lerp(float(G[B]), float(G[B+2]), X-I), Y-J);
+	};
+	return FMath::Lerp(Plane(K), Plane(K+1), Z-K) / 255.f;
 }
 
 float FAerosCloudVolume::SampleRain(const TArray<uint8>& RG8, const FAerosCloudVolumeDesc& Desc, const FVector& World, float AltKm)
@@ -174,6 +195,8 @@ void FAerosCloudVolume::Build(const FAerosSnapshot& Snap, const FAerosCloudVolum
 		Sh.TowerR = FMath::Clamp(S.RadiusKm * 0.35f, 2.f, 6.f) * Mini;
 		Sh.CoreR = FMath::Max(S.RadiusKm * 0.6f, 3.f) * Mini;
 		Sh.Overshoot = FMath::Clamp((S.MaxUpdraft - 30.f) / 20.f, 0.f, 1.f) * 2.f;
+		const float Pulse = 0.5f + 0.5f * FMath::Sin(float(FMath::Fmod(Snap.SimTime, 360.0)) * (2.f * PI / 360.f) + float(S.Id % 97));
+		Sh.Overshoot *= 0.68f + Pulse * 0.44f;
 		Sh.Darkness = FMath::Clamp(FMath::Sqrt(S.MaxRainRate / 100.f), 0.f, 1.f);
 		// Collapse: the updraft falls well under its best, the tower thins (it rains itself out)
 		if (S.Stage == EAerosStormStage::Dissipating && S.PeakUpdraft > 5.f)
@@ -206,17 +229,32 @@ void FAerosCloudVolume::Build(const FAerosSnapshot& Snap, const FAerosCloudVolum
 			Sh.Darkness = FMath::Min(Sh.Darkness * FMath::Lerp(1.f, FMath::Lerp(0.3f, 1.25f, Load), Sh.Rot), 1.f);
 			Sh.HookR = FMath::Lerp(2.2f, 3.4f, Load) * Mini;
 			Sh.HookCover = FMath::DegreesToRadians(FMath::Lerp(190.f, 320.f, Smooth(0.5f, 0.9f, Load))) * Smooth(0.3f, 0.45f, Load);
+			Sh.HookCover *= 0.83f + 0.17f * Pulse;
+			Sh.HookR *= 1.08f - 0.16f * Pulse;
 			Sh.RainScale = FMath::Lerp(1.f, FMath::Lerp(0.35f, 1.15f, Load), Sh.Rot);
 		}
-		// Flanking line: towers stepping down behind the updraft, on the mesocyclone's side
+		// The updraft narrows above the inflow and opens into the anvil.
+		// Use continuous rain load so classification changes do not pop the silhouette.
+		const float Wet = Smooth(0.2f, 0.85f, S.PrecipLoad);
+		Sh.Waist = Sh.Rot * FMath::Lerp(0.29f, 0.06f, Wet);
+		Sh.Spread = Smooth(0.f, 0.65f, S.Anvil) * (0.32f + 0.33f * Sh.Rot);
+		const bool bCluster = S.Type == EAerosStormType::Multicell;
+		Sh.FlankCount = S.Type == EAerosStormType::SingleCell ? 0 : (bCluster ? 4 : 3);
+		// Young cells cluster on both sides of the outflow. A rotating storm
+		// instead feeds from one side, with progressively shorter turrets.
 		const float FX = -Sh.MX + Sh.RX, FY = -Sh.MY + Sh.RY;
 		const float FL = FMath::Max(FMath::Sqrt(FX * FX + FY * FY), 0.001f);
-		static const float FlankFrac[4] = { 0.8f, 0.6f, 0.45f, 0.3f };
-		for (int32 K = 0; K < 4; ++K)
+		static constexpr float Heights[] = { 0.78f, 0.53f, 0.41f, 0.29f };
+		static constexpr float Offset[] = { 0.45f, -0.83f, 0.68f, -0.32f };
+		for (int32 K = 0; K < Sh.FlankCount; ++K)
 		{
-			Sh.FlankX[K] = Sh.UX + FX / FL * 4.f * (K + 1);
-			Sh.FlankY[K] = Sh.UY + FY / FL * 4.f * (K + 1);
-			Sh.FlankTop[K] = Sh.LCL + FlankFrac[K] * (Sh.EL - Sh.LCL);
+			const float Along = Mini * (3.3f + 3.05f * K + Offset[K]);
+			const float Across = Offset[K] * (bCluster ? 5.2f : 1.1f) * Mini;
+			Sh.FlankX[K] = Sh.UX + (FX * Along - FY * Across) / FL;
+			Sh.FlankY[K] = Sh.UY + (FY * Along + FX * Across) / FL;
+			const float Fraction = Heights[K] + (bCluster && (K % 2) ? 0.25f : 0.f);
+			Sh.FlankTop[K] = Sh.LCL + Fraction * (Sh.EL - Sh.LCL) * (1.f - 0.6f * Sh.Collapse);
+			Sh.FlankR[K] = Mini * (1.13f + 1.48f * Fraction) * (1.f - Sh.Waist);
 		}
 		const float Lean = 0.25f * (Sh.EL - Sh.LCL);
 		Sh.Reach = FMath::Max(Sh.TowerR + Lean, FMath::Max(Sh.CoreR + 2.f, 18.f)) + 2.f;
@@ -290,6 +328,7 @@ void FAerosCloudVolume::Build(const FAerosSnapshot& Snap, const FAerosCloudVolum
 			// Column from the simulation (nearest cell): stratiform deck, gust front, convection
 			float StratDensity = 0.f, StratBase = 0.f, StratTop = 0.f, Gust = 0.f, Conv = 0.f;
 			float ConvBase = 0.f, ConvTop = 0.f, ConvRain = 0.f;
+			float RainLoss = 0.f, RainGround = 0.f;
 			float GX = 0.f, GY = 0.f;
 			if (Snap.WorldToGrid(World, GX, GY))
 			{
@@ -323,6 +362,8 @@ void FAerosCloudVolume::Build(const FAerosSnapshot& Snap, const FAerosCloudVolum
 					ConvBase = Ground + Mix(C00.CloudBase, C10.CloudBase, C01.CloudBase, C11.CloudBase) * 0.001f;
 					ConvTop = FMath::Max(Ground + Mix(C00.CloudTop, C10.CloudTop, C01.CloudTop, C11.CloudTop) * 0.001f, ConvBase + 1.f);
 					ConvRain = FMath::Clamp(FMath::Sqrt(FMath::Max(Mix(C00.PrecipRate, C10.PrecipRate, C01.PrecipRate, C11.PrecipRate), 0.f) / 100.f), 0.f, 1.f);
+					RainGround = Ground;
+					RainLoss = Mix(C00.EvaporatedRate, C10.EvaporatedRate, C01.EvaporatedRate, C11.EvaporatedRate);
 				}
 			}
 
@@ -349,7 +390,8 @@ void FAerosCloudVolume::Build(const FAerosSnapshot& Snap, const FAerosCloudVolum
 				float Ang = FMath::Atan2(-(HX * Sh.MX + HY * Sh.MY), -(HX * Sh.RX + HY * Sh.RY));
 				if (Ang < -0.35f) Ang += 2.f * PI;
 				const float Sweep = Smooth(-0.35f, 0.f, Ang) * (1.f - Smooth(Sh.HookCover - 0.6f, Sh.HookCover, Ang));
-				const float Band = 1.f - Smooth(0.55f, 1.3f, FMath::Abs(Dist - Sh.HookR));
+				const float Arc = Sh.HookR * (1.13f - 0.075f * Ang);
+				const float Band = 1.f - Smooth(0.38f, 1.32f, FMath::Abs(Dist - Arc));
 				const float Hook = 0.75f * Sh.Darkness * Sh.Rot * Sweep * Band;
 				if (Hook > HookRain) { HookRain = Hook; HookBase = Sh.LCL; }
 			}
@@ -365,7 +407,12 @@ void FAerosCloudVolume::Build(const FAerosSnapshot& Snap, const FAerosCloudVolum
 					const float Col = 0.9f * Smooth(0.15f, 0.5f, Conv) * Smooth(ConvBase - 0.1f, ConvBase + 0.25f, Alt) * (1.f - Smooth(ConvTop - 0.6f, ConvTop + 0.5f, Alt));
 					Dens = FMath::Max(Dens, Col);
 					if (Col > 0.f) Dark = FMath::Max(Dark, ConvRain * Col);
-					if (Alt < ConvBase && ConvRain > 0.05f) RainAmount = FMath::Max(RainAmount, ConvRain * Smooth(0.15f, 0.5f, Conv));
+					if (Alt < ConvBase && (ConvRain > 0.05f || RainLoss > 0.01f))
+					{
+						const float Height = Smooth(RainGround, FMath::Max(RainGround + 0.05f, ConvBase), Alt);
+						const float Shaft = FMath::Sqrt(ConvRain * ConvRain + 0.01f * RainLoss * Height * Height);
+						RainAmount = FMath::Max(RainAmount, Shaft * Smooth(0.15f, 0.5f, Conv));
+					}
 				}
 
 				// Stratiform deck
@@ -402,24 +449,35 @@ void FAerosCloudVolume::Build(const FAerosSnapshot& Snap, const FAerosCloudVolum
 						const float Lean = 0.25f * (Alt - Sh.LCL);
 						const float D = FMath::Sqrt(FMath::Square(PX - (Sh.UX + DX5 * Lean)) + FMath::Square(PY - (Sh.UY + DY5 * Lean)));
 						const float Dome = Alt > Sh.EL - 1.f ? FMath::Sqrt(FMath::Max(1.f - FMath::Square(Alt - (Sh.EL - 1.f)), 0.f)) : 1.f;
-						const float R = Sh.TowerR * FMath::Max(Dome, 0.05f);
+						const float T = (Alt - Sh.LCL) / (Sh.EL - Sh.LCL);
+						const float Neck = Smooth(0.05f, 0.35f, T) * (1.f - Smooth(0.42f, 0.71f, T));
+						const float Profile = 1.12f - (0.16f + Sh.Waist) * Neck + Sh.Spread * Smooth(0.62f, 0.94f, T);
+						const float R = Sh.TowerR * Profile * FMath::Max(Dome, 0.05f);
 						// No darkness here: the glaciated upper tower is bright white; its dark base comes
 						// from the renderer's self-shadowing, not from the albedo
 						Dens = FMath::Max(Dens, (1.f - 0.4f * Sh.Collapse) * (1.f - Smooth(0.6f * R, R, D)));
 					}
 					// Overshooting top above the EL
-					if (Sh.Overshoot > 0.f && Alt > Sh.EL && Alt < Sh.EL + Sh.Overshoot)
+					if (Sh.Overshoot > 0.f && Alt > Sh.EL - 0.85f && Alt < Sh.EL + Sh.Overshoot + 0.3f)
 					{
-						const float Lean = 0.25f * (Sh.EL - Sh.LCL);
-						const float D = FMath::Sqrt(FMath::Square(PX - (Sh.UX + DX5 * Lean)) + FMath::Square(PY - (Sh.UY + DY5 * Lean)));
-						const float R = 0.5f * Sh.TowerR * FMath::Sqrt(FMath::Max(1.f - FMath::Square((Alt - Sh.EL) / Sh.Overshoot), 0.f));
-						if (R > 0.01f) Dens = FMath::Max(Dens, 1.f - Smooth(0.6f * R, R, D));
+						// Overlap the narrowing tower. A sheared plume with a windward
+						// shoulder avoids a detached, perfectly hemispherical cap.
+						const float CapZ = Alt - Sh.EL;
+						const float Lean = 0.25f * (Sh.EL - Sh.LCL) + 0.36f * CapZ;
+						const float CapX = PX - (Sh.UX + DX5 * Lean), CapY = PY - (Sh.UY + DY5 * Lean);
+						const float Along = CapX * DX5 + CapY * DY5;
+						const float Q = (CapX*CapX + CapY*CapY - 0.35f*Along*Along) / FMath::Square(Sh.TowerR);
+						const float Cap = Sh.Overshoot * (1.f - 3.1f * Q) - 0.14f * Along;
+						const float Fill = Smooth(0.f, 0.42f, Sh.Overshoot) * Smooth(-0.85f, -0.25f, CapZ)
+							* (1.f - Smooth(0.22f, 0.52f, Q)) * (1.f - Smooth(Cap - 0.38f, Cap + 0.26f, CapZ));
+						Dens = FMath::Max(Dens, Fill);
 					}
 					// Precipitation core (forward flank): thick, dark
 					if (Alt >= Sh.LCL && Alt <= 0.7f * Sh.EL)
 					{
 						const float D = FMath::Sqrt(FMath::Square(PX - Sh.HX) + FMath::Square(PY - Sh.HY));
-						const float Core = 0.8f * (1.f - Smooth(0.7f * Sh.CoreR, Sh.CoreR, D));
+						const float Cap = 1.f - Smooth(0.42f * Sh.EL, 0.7f * Sh.EL, Alt);
+						const float Core = 0.8f * Cap * (1.f - Smooth(0.42f * Sh.CoreR, Sh.CoreR, D));
 						if (Core > 0.f)
 						{
 							Dens = FMath::Max(Dens, Core);
@@ -436,13 +494,14 @@ void FAerosCloudVolume::Build(const FAerosSnapshot& Snap, const FAerosCloudVolum
 					}
 					// (The wall cloud is drawn by the renderer, rotating: AerosCloudDensity.ush, storm descriptors)
 					// Flanking line: smaller domed towers
-					for (int32 F = 0; F < 4; ++F)
+					for (int32 F = 0; F < Sh.FlankCount; ++F)
 					{
 						if (Alt < Sh.LCL || Alt > Sh.FlankTop[F]) continue;
-						const float D = FMath::Sqrt(FMath::Square(PX - Sh.FlankX[F]) + FMath::Square(PY - Sh.FlankY[F]));
+						const float Drift = 0.19f * (Alt - Sh.LCL);
+						const float D = FMath::Sqrt(FMath::Square(PX - Sh.FlankX[F] - DX5 * Drift) + FMath::Square(PY - Sh.FlankY[F] - DY5 * Drift));
 						const float Top = Sh.FlankTop[F];
 						const float Dome = Alt > Top - 0.8f ? FMath::Sqrt(FMath::Max(1.f - FMath::Square((Alt - (Top - 0.8f)) / 0.8f), 0.f)) : 1.f;
-						const float R = 1.5f * FMath::Max(Dome, 0.05f);
+						const float R = Sh.FlankR[F] * FMath::Max(Dome, 0.05f) * (1.f - 0.31f * Smooth(Sh.LCL, Top, Alt));
 						Dens = FMath::Max(Dens, 0.9f * (1.f - Smooth(0.6f * R, R, D)));
 					}
 				}

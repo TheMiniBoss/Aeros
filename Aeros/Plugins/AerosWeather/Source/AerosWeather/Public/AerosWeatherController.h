@@ -79,6 +79,10 @@ public:
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aeros|Scene")
 	bool bDriveFog = true;
 
+	/** Feed local gusts to wind-responsive foliage such as SpeedTree. */
+	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aeros|Scene")
+	bool bDriveFoliageWind = true;
+
 	UPROPERTY(EditAnywhere, BlueprintReadWrite, Category = "Aeros|Scene")
 	float BaseFogDensity = 0.01f;
 
@@ -97,6 +101,8 @@ private:
 	/** Tornadoes drawn by the custom renderer (the 4 nearest), each with its fade in / out of the set. */
 	void GatherCloudTornadoes(class UAerosWeatherSubsystem* Sub, float DeltaSeconds, struct FAerosCloudRenderParams& P);
 	TMap<TWeakObjectPtr<class AAerosTornado>, float> TornadoFades;
+	// Parent-relative offset in cm, smoothed across grid swaps.
+	TMap<TWeakObjectPtr<class AAerosTornado>, FVector> FunnelAttachments;
 	TSet<TWeakObjectPtr<class AAerosTornado>> TornadoBaseLogged;
 	/** Rotating storms drawn by the custom renderer (wall cloud, striations): the 4 nearest, fades and spin per id. */
 	void GatherCloudStorms(class UAerosWeatherSubsystem* Sub, float DeltaSeconds, struct FAerosCloudRenderParams& P);
@@ -119,6 +125,10 @@ private:
 
 	float SkyTimer = 0.f;
 	float SmoothedFog = 0.f;
+	UPROPERTY(Transient)
+	TObjectPtr<class UWindDirectionalSourceComponent> FoliageWind;
+	FVector FoliageFlow = FVector::ZeroVector;
+	float FoliageTimer = 0.f;
 	float BaseSunIntensity = -1.f;
 	FLinearColor SmoothedTint = FLinearColor(0.45f, 0.55f, 0.7f);
 	bool bTintActive = false;

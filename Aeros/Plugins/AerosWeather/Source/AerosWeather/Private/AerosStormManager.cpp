@@ -151,7 +151,11 @@ void UAerosStormManager::UpdateTornadoGenesis()
 
 		const int32 Seed = Owner->GetSimulationSettings().Seed;
 		const float Roll = Aeros::Phys::Hash01(uint32(Seed), uint32(S.Id), uint32(CheckIndex), 0x70AD0);
-		const float Chance = FMath::Clamp(0.15f * Settings->TornadoFrequency * FMath::Clamp(S.STP, 0.5f, 3.f), 0.f, 0.9f);
+		// Prefer a recovered, rotating updraft to an occluding cell for successive cycles.
+		const float Recovery = FMath::Clamp(S.MaxUpdraft / FMath::Max(10.f, S.PeakUpdraft), 0.f, 1.f);
+		const float Cycle = S.Stage == EAerosStormStage::Dissipating ? 0.f :
+			FMath::Lerp(0.32f, 1.16f, Recovery) * FMath::Clamp(S.Mesocyclone + 0.35f, 0.6f, 1.f);
+		const float Chance = FMath::Clamp(0.15f * Cycle * Settings->TornadoFrequency * FMath::Clamp(S.STP, 0.5f, 3.f), 0.f, 0.9f);
 		if (Roll < Chance)
 		{
 			SpawnTornado(S, Aeros::Phys::Hash01(uint32(Seed), uint32(S.Id), uint32(CheckIndex), 1),
@@ -189,6 +193,20 @@ AAerosTornado* UAerosStormManager::SpawnTornado(const FAerosStormData& Storm, fl
 	const FVector TrackVel = Storm.Velocity.Size2D() > 1.0 ? Storm.Velocity : FVector(10, 0, 0);
 	T->ServerInitialize(Storm.Id, MaxWind, Core, Life, TrackVel, int32(RandA * 100000.f));
 	T->FinishSpawning(FTransform(Location));
+	// Separate replicated actor, lifetime, damage and wind field. Never recurse
+	// through SpawnTornado or exceed the four simultaneous render slots.
+	if (Storm.Id >= 0 && MaxWind > 70.f && Storm.Mesocyclone > 0.65f && RandB < 0.21f && Tornadoes.Num() < 4)
+	{
+		auto* Companion = World->SpawnActorDeferred<AAerosTornado>(Cls, FTransform(Location), nullptr, nullptr,
+			ESpawnActorCollisionHandlingMethod::AlwaysSpawn);
+		if (Companion)
+		{
+			Companion->bSatellite = true;
+			Companion->ServerInitialize(Storm.Id, MaxWind * 0.56f, FMath::Max(18.f, Core * 0.28f),
+				Life * 0.48f, TrackVel, int32(RandA * 100000.f) ^ 0x33ac);
+			Companion->FinishSpawning(FTransform(Location + Companion->OrbitOffset()));
+		}
+	}
 
 	UE_LOG(LogAeros, Log, TEXT("Aeros: tornado (peak EF%d, %.0f m/s, core %.0f m, life %.0f s) under storm %d"), T->GetPeakEFRating(), MaxWind, Core, Life, Storm.Id);
 	return T;
@@ -232,7 +250,7 @@ void UAerosStormManager::UpdateHurricanes()
 	if (!Snap || !World) return;
 
 	TSet<int32> Alive;
-	for (const FAerosCycloneData& C : Snap->Cyclones)
+	for (const FAerosCycloneData& C : Owner->DisplayedCyclones())
 	{
 		Alive.Add(C.Id);
 		AAerosHurricane* H = nullptr;

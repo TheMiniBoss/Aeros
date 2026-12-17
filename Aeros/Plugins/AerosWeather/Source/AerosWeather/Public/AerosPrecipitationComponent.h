@@ -85,7 +85,7 @@ public:
 	TObjectPtr<UStaticMesh> SolidMesh;
 
 private:
-	struct FParticle { FVector Pos; FVector Vel; float Size; bool bSolid; bool bAlive; };
+	struct FParticle { FVector Pos; FVector Vel; float Size; bool bSolid; bool bAlive; float Bounce = 0.f; };
 
 	void UpdateNiagara();
 	void UpdateFallback(float DeltaTime);
@@ -105,6 +105,9 @@ private:
 	float GroundZ = 0.f;
 	float GroundTimer = 0.f;
 	float HailSoundAccum = 0.f;
+	FRandomStream RainNoise{7927};
+	float RainLow = 0.f, RainDrop = 0.f, RainVolume = 0.f;
+	bool bSynthRain = false;
 	bool bNiagara = false;
 	FRandomStream Rand;
 };

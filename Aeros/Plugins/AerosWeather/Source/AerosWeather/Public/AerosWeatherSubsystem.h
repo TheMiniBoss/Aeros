@@ -60,6 +60,11 @@ public:
 	UFUNCTION(BlueprintCallable, Category = "Aeros|Simulation")
 	void StartSimulation(const FAerosSimulationSettings& Settings);
 
+	UFUNCTION(BlueprintCallable, Category="Aeros|Recording")
+	bool SaveWeather(const FString& Slot = TEXT("AerosWeather"));
+	UFUNCTION(BlueprintCallable, Category="Aeros|Recording")
+	bool LoadWeather(const FString& Slot = TEXT("AerosWeather"), bool bReplay = false);
+
 	UFUNCTION(BlueprintCallable, Category = "Aeros|Simulation")
 	void StopSimulation();
 
@@ -198,6 +203,20 @@ public:
 	UFUNCTION(BlueprintPure, Category = "Aeros|Query")
 	TArray<FAerosStormData> GetStorms(bool bIncludeDead = false) const;
 
+	// Game thread only. References expire on the next weather tick.
+	const TArray<FAerosStormData>& DisplayedStorms() const { return ShownStorms; }
+	const FAerosStormData* DisplayedStorm(int32 Id) const
+	{
+		return ShownStorms.FindByPredicate([Id](const FAerosStormData& S) { return S.Id == Id; });
+	}
+	// World cm per real second, including display smoothing and time scale.
+	FVector DisplayedStormVelocity(int32 Id) const
+	{
+		const auto* Track = DisplayTracks.Find(Id);
+		return Track ? Track->Speed : FVector::ZeroVector;
+	}
+	const TArray<FAerosCycloneData>& DisplayedCyclones() const { return ShownCyclones; }
+
 	UFUNCTION(BlueprintPure, Category = "Aeros|Query")
 	TArray<FAerosCycloneData> GetCyclones() const;
 
@@ -293,6 +312,11 @@ private:
 	void UpdateTerrainSampling();
 
 	FAerosSimulationSettings ActiveSettings;
+	UPROPERTY(Transient)
+	TObjectPtr<class UAerosWeatherRecording> Recording;
+	double ReplayUntil = -1.0;
+	bool bRestoring = false;
+	bool bReplayPlayback = false;
 	TUniquePtr<FAerosSimulationThread> SimThread;
 
 	UPROPERTY(Transient)
@@ -320,6 +344,17 @@ private:
 	FAerosSnapshotPtr Current;
 	FAerosSnapshotPtr Previous;
 	float SnapshotAlpha = 1.f;
+	TArray<FAerosStormData> ShownStorms;
+	TArray<FAerosCycloneData> ShownCyclones;
+	double DisplayRate = 1.0;
+	double ClockDebt = 0.0;
+	struct FDisplayTrack
+	{
+		FVector Input, Position, Speed;
+		uint64 Frame = 0;
+	};
+	TMap<int64, FDisplayTrack> DisplayTracks;
+	uint64 TrackFrame = 0;
 	// Recent published states (oldest first): the display runs on its own smooth clock between them
 	TArray<FAerosSnapshotPtr> History;
 	bool bDisplayWaiting = false;   // the display caught up with the newest state and holds (debug)

@@ -2,6 +2,7 @@
 
 #include "AerosChasePawn.h"
 #include "AerosChaseHUD.h"
+#include "AerosPauseInput.h"
 #include "AerosDemoGameMode.h"
 #include "AerosDemoTerrain.h"
 #include "AerosWeatherSubsystem.h"
@@ -271,6 +272,7 @@ void AAerosChasePawn::Tick(float DeltaSeconds)
 		}
 		if (AerosChasePawnInternal::KeyPressed(PC, { EKeys::BackSpace })) GoToMenu();
 		else if (AerosChasePawnInternal::KeyPressed(PC, { EKeys::Enter })) { if (UAerosWeatherSubsystem* EndSub = UAerosWeatherSubsystem::Get(this)) EndSub->SetPaused(false); EndReason = TEXT("Journ\u00E9e arr\u00EAt\u00E9e."); EndDay(); }
+		if (State != EAerosChaseState::Paused) AerosPauseInput::SetFreeCursor(PC, false);
 		break;
 	case EAerosChaseState::Summary:
 		TickSummary(PC);
@@ -576,7 +578,14 @@ void AAerosChasePawn::TickDriving(APlayerController* PC, float DeltaSeconds)
 	if (Sub->GetStorms().Num() > 0) { bStormSeen = true; NoStormTime = 0.f; }
 	else NoStormTime += DeltaSeconds;
 	if (bStormSeen && NoStormTime > 15.f) { EndReason = TEXT("L'orage s'est dissip\u00E9."); EndDay(); return; }
-	if (KeyPressed(PC, { EKeys::Escape, EKeys::P })) { State = EAerosChaseState::Paused; StateTime = 0.f; Sub->SetPaused(true); return; }
+	if (KeyPressed(PC, { EKeys::Escape, EKeys::P }))
+	{
+		State = EAerosChaseState::Paused;
+		StateTime = 0.f;
+		Sub->SetPaused(true);
+		AerosPauseInput::SetFreeCursor(PC, true);
+		return;
+	}
 	if (KeyPressed(PC, { EKeys::BackSpace })) { GoToMenu(); return; }
 
 	if (bAutopilot) TickAutopilot(DeltaSeconds);
